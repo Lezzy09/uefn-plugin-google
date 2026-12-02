@@ -454,6 +454,11 @@ def account_status(config_dir: str | None) -> dict[str, Any]:
     return {"loggedIn": state is True}
 
 
+def account_usage(config_dir: str | None) -> list[dict[str, Any]]:
+    binary = agy_cli.resolve_bin(str(_cfg().get("cli_path") or ""))
+    return (agy_cli.account_usage(binary) if binary else None) or []
+
+
 def popup_submit(code: str = "") -> dict[str, Any]:
     out = agy_cli.submit_code(code)
     if out.get("logged_in"):

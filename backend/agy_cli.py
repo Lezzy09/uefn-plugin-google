@@ -248,6 +248,71 @@ def forget_models() -> None:
     _models.update(at=0.0, bin="")
 
 
+# ── plan usage (`agy usage --json`) ─────────────────────────────────────
+# Google's own signed CLI reads its own quota: Ducky never touches the sign-in's tokens or
+# calls Google's quota service itself, so it stays inside Antigravity's terms.
+
+_usage: dict[str, Any] = {"at": 0.0, "bin": "", "rows": None}
+USAGE_TTL_S = 60.0
+_WINDOW_LABEL = {"5h": "5-hour limit", "weekly": "Weekly"}
+
+
+def _reset_text(iso: str, now: float) -> tuple[str, float | None]:
+    import datetime as _dt
+
+    try:
+        at = _dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return "", None
+    left = int(at - now)
+    if at <= 0 or left <= 0:  # 1970: an untouched window (nothing used, no reset pending)
+        return "", None
+    d, rem = divmod(left, 86400)
+    h, m = rem // 3600, rem % 3600 // 60
+    text = f"{d}d {h}h" if d else (f"{h} hr {m} min" if h else f"{max(m, 1)} min")
+    return f"Resets in {text}", at
+
+
+def parse_usage(payload: Any, *, now: float | None = None) -> list[dict[str, Any]]:
+    """Bars from ``agy usage --json``: one per model group's 5-hour and weekly window."""
+    now = time.time() if now is None else now
+    data = ((payload or {}).get("command") or {}).get("data") if isinstance(payload, dict) else None
+    rows: list[dict[str, Any]] = []
+    for group in (data or {}).get("groups") or []:
+        name = str(group.get("name") or "").strip()
+        for bucket in group.get("buckets") or []:
+            try:
+                left = float(bucket["remaining_fraction"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            window = str(bucket.get("window") or "")
+            label = _WINDOW_LABEL.get(window) or str(bucket.get("name") or window)
+            used = max(0.0, min(100.0, (1.0 - left) * 100.0))
+            row: dict[str, Any] = {"id": str(bucket.get("id") or f"{name}-{window}"),
+                                   "label": f"{name} · {label}" if name else label,
+                                   "used": used, "limit": 100.0, "readout": f"{int(round(used))}%"}
+            reset, at = _reset_text(str(bucket.get("reset_time") or ""), now)
+            if reset:
+                row.update(reset=reset, resets_at=at)
+            rows.append(row)
+    return rows
+
+
+def account_usage(binary: str, *, run: Callable[..., Any] = subprocess.run) -> list[dict[str, Any]] | None:
+    """This PC's Antigravity bars, asked at most once a minute; None when agy can't tell."""
+    now = time.monotonic()
+    if _usage["bin"] == binary and now - _usage["at"] < USAGE_TTL_S:
+        return _usage["rows"]
+    try:
+        proc = run([binary, "usage", "--json"], capture_output=True, text=True, encoding="utf-8",
+                   errors="replace", stdin=subprocess.DEVNULL, timeout=45, **hidden())
+        rows = parse_usage(json.loads(proc.stdout or "null")) if proc.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        rows = []
+    _usage.update(at=now, bin=binary, rows=rows or None)
+    return _usage["rows"]
+
+
 # ── Settings sign-in (code box) ─────────────────────────────────────────
 
 def _stop_login() -> None:

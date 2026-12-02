@@ -14,7 +14,7 @@ from backend.test_registration import _registered
 def test_registered_with_a_code_box_login_under_google() -> None:
     agent = _registered().coding_agents["antigravity"]
     for hook in ("login", "login_submit", "login_status", "login_cancel", "logout", "is_limit_error",
-                 "account_env", "account_browser_login", "account_status", "account_logout"):
+                 "account_env", "account_browser_login", "account_status", "account_logout", "account_usage"):
         assert callable(agent[hook]), hook
     assert agent["settings_defaults"]["auto_approve"] is True
     assert isinstance(agent["factory"](), aga.AntigravityAdapter)
@@ -432,3 +432,41 @@ def test_a_running_tool_gets_the_longer_limit() -> None:
     stalled = aga.watch_stall(state, stop, None, idle_s=0.01, tool_idle_s=60, poll=0.01)
     assert not stop.wait(0.1) and not stalled.is_set()
     stop.set()
+
+
+# Trimmed from a real `agy usage --json` (Dec 2026).
+USAGE_JSON = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+    {"name": "Gemini Models", "buckets": [
+        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.877, "reset_time": "2026-12-08T06:04:07Z"},
+        {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.816, "reset_time": "2026-12-02T23:27:03Z"}]},
+    {"name": "Claude and GPT models", "buckets": [
+        {"id": "3p-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}]}]}}}
+
+
+def test_usage_bars_come_from_googles_own_cli(monkeypatch) -> None:
+    """Bars come from Google's signed `agy usage --json`, never its tokens; asked once a minute."""
+    import datetime as dt
+
+    now = dt.datetime(2026, 12, 2, 21, 43, 3, tzinfo=dt.timezone.utc).timestamp()
+    rows = agy_cli.parse_usage(USAGE_JSON, now=now)
+    assert [(r["id"], r["label"], r["readout"]) for r in rows] == [
+        ("gemini-weekly", "Gemini Models · Weekly", "12%"),
+        ("gemini-5h", "Gemini Models · 5-hour limit", "18%"),
+        ("3p-5h", "Claude and GPT models · 5-hour limit", "0%")]
+    assert rows[1]["reset"] == "Resets in 1 hr 44 min" and rows[0]["reset"] == "Resets in 5d 8h"
+    assert "reset" not in rows[2]  # 1970: nothing used yet
+    assert agy_cli.parse_usage({"status": "ERROR"}) == []
+
+    calls: list[list[str]] = []
+
+    def run(argv, **_kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(USAGE_JSON), "")
+
+    agy_cli._usage.update(at=0.0, bin="")
+    assert len(agy_cli.account_usage("agy.exe", run=run)) == 3
+    assert len(agy_cli.account_usage("agy.exe", run=run)) == 3
+    assert calls == [["agy.exe", "usage", "--json"]]  # cached
+    monkeypatch.setattr(agy_cli, "resolve_bin", lambda override="": "")  # no Google-signed agy: no bars
+    assert aga.account_usage(None) == []
+    agy_cli._usage.update(at=0.0, bin="")

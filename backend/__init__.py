@@ -94,6 +94,7 @@ def register(api) -> None:
         account_browser_login=aga.account_browser_login,
         account_status=aga.account_status,
         account_logout=aga.account_logout,
+        account_usage=aga.account_usage,
         is_limit_error=aga.is_limit_error,
     )
     agy_cli.refresh_agents()  # a plugin update or reload re-reads Antigravity's models now, not in 10 minutes
