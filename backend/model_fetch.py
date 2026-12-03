@@ -9,13 +9,22 @@ import time
 from dataclasses import fields
 from typing import Any
 
-from backend.agent.model_fetch import (
-    ModelInfo,
-    _PricingRow,
-    _cache_put,
-    _float_from_record,
-    _merge_prices,
-)
+try:
+    from backend.plugin_api import (
+        ModelInfo,
+        _PricingRow,
+        _cache_put,
+        _float_from_record,
+        _merge_prices,
+    )
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.model_fetch import (
+        ModelInfo,
+        _PricingRow,
+        _cache_put,
+        _float_from_record,
+        _merge_prices,
+    )
 
 _log = logging.getLogger(__name__)
 _CACHE_TTL_S = 6 * 3600.0

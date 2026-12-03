@@ -14,15 +14,32 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from backend.agent.coding_agents.base import (
-    CodingAgentCapabilities,
-    CodingAgentInfo,
-    CodingAgentLaunchResult,
-    which_cli,
-)
-from backend.agent.coding_agents.cli_shared import finalize_cli_turn, truncate_tool_result
-from backend.agent.coding_agents.proc_exec import run_streaming_process
-from backend.agent.coding_agents.settings_helpers import coding_agent_cfg
+try:
+    from backend.plugin_api import (
+        CodingAgentCapabilities,
+        CodingAgentInfo,
+        CodingAgentLaunchResult,
+        which_cli,
+    )
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.coding_agents.base import (
+        CodingAgentCapabilities,
+        CodingAgentInfo,
+        CodingAgentLaunchResult,
+        which_cli,
+    )
+try:
+    from backend.plugin_api import finalize_cli_turn, truncate_tool_result
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.coding_agents.cli_shared import finalize_cli_turn, truncate_tool_result
+try:
+    from backend.plugin_api import run_streaming_process
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.coding_agents.proc_exec import run_streaming_process
+try:
+    from backend.plugin_api import coding_agent_cfg
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.coding_agents.settings_helpers import coding_agent_cfg
 
 _GEMINI_INSTALL = "npm install -g @google/gemini-cli"
 
@@ -75,7 +92,10 @@ def account_env(config_dir: str | None) -> dict[str, str]:
     folder = _dot_gemini(config_dir)
     folder.mkdir(parents=True, exist_ok=True)
     try:
-        from backend.agent.accounts import share_config
+        try:
+            from backend.plugin_api import share_config
+        except ImportError:  # app older than backend.plugin_api
+            from backend.agent.accounts import share_config
 
         share_config(Path.home() / ".gemini", folder, SHARED_DIRS, SHARED_FILES)
     except Exception:
@@ -186,7 +206,10 @@ def pick_gemini_key(env: dict[str, str]) -> tuple[str, str]:
     if env.get("GEMINI_API_KEY") or env.get(HOME_ENV):
         return "", ""
     try:
-        from backend.agent import accounts
+        try:
+            from backend.plugin_api import accounts
+        except ImportError:  # app older than backend.plugin_api
+            from backend.agent import accounts
 
         acc = accounts.pick_account("gemini")
         key = (accounts.account_key("gemini", acc) or "").strip()
@@ -195,7 +218,10 @@ def pick_gemini_key(env: dict[str, str]) -> tuple[str, str]:
     except Exception:
         pass
     try:
-        from backend.agent.secrets import get_key
+        try:
+            from backend.plugin_api import get_key
+        except ImportError:  # app older than backend.plugin_api
+            from backend.agent.secrets import get_key
 
         return "default", (get_key("gemini") or "").strip()
     except Exception:
@@ -207,7 +233,10 @@ def note_key_limit(account_id: str, *texts: Any) -> None:
     if not account_id or not any(is_limit_error(t) for t in texts if t):
         return
     try:
-        from backend.agent.accounts import mark_exhausted
+        try:
+            from backend.plugin_api import mark_exhausted
+        except ImportError:  # app older than backend.plugin_api
+            from backend.agent.accounts import mark_exhausted
 
         mark_exhausted("gemini", account_id)
     except Exception:
@@ -432,7 +461,10 @@ class GeminiCliAdapter:
 
     def _auto_approve(self) -> bool:
         try:
-            from frontend.settings import PanelSettings
+            try:
+                from backend.plugin_api import PanelSettings
+            except ImportError:  # app older than backend.plugin_api
+                from frontend.settings import PanelSettings
 
             cfg = coding_agent_cfg(PanelSettings.load(), self.id)
         except Exception:

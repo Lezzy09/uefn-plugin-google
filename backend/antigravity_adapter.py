@@ -18,10 +18,22 @@ import time
 from pathlib import Path
 from typing import Any
 
-from backend.agent.coding_agents.base import CodingAgentCapabilities, CodingAgentInfo, CodingAgentLaunchResult
-from backend.agent.coding_agents.cli_shared import finalize_cli_turn, truncate_tool_result
-from backend.agent.coding_agents.proc_exec import run_streaming_process
-from backend.agent.coding_agents.settings_helpers import coding_agent_cfg
+try:
+    from backend.plugin_api import CodingAgentCapabilities, CodingAgentInfo, CodingAgentLaunchResult
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.coding_agents.base import CodingAgentCapabilities, CodingAgentInfo, CodingAgentLaunchResult
+try:
+    from backend.plugin_api import finalize_cli_turn, truncate_tool_result
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.coding_agents.cli_shared import finalize_cli_turn, truncate_tool_result
+try:
+    from backend.plugin_api import run_streaming_process
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.coding_agents.proc_exec import run_streaming_process
+try:
+    from backend.plugin_api import coding_agent_cfg
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.coding_agents.settings_helpers import coding_agent_cfg
 
 from . import agy_cli
 
@@ -289,7 +301,10 @@ class AgyStream:
 def _cfg(settings: Any = None) -> dict[str, Any]:
     try:
         if settings is None:
-            from frontend.settings import PanelSettings
+            try:
+                from backend.plugin_api import PanelSettings
+            except ImportError:  # app older than backend.plugin_api
+                from frontend.settings import PanelSettings
 
             settings = PanelSettings.load()
         return coding_agent_cfg(settings, AGENT_ID)

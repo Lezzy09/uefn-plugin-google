@@ -263,7 +263,10 @@ def _watch(state: dict[str, Any], creds: Path, timeout_s: float, poll_s: float, 
 def _refresh_agents() -> None:
     """Settings' Google dot and the model picker read a 10-minute detect cache: re-probe now."""
     try:
-        from backend.agent.coding_agents.base import invalidate_detect_cache, kick_detect_refresh
+        try:
+            from backend.plugin_api import invalidate_detect_cache, kick_detect_refresh
+        except ImportError:  # app older than backend.plugin_api
+            from backend.agent.coding_agents.base import invalidate_detect_cache, kick_detect_refresh
 
         invalidate_detect_cache()
         kick_detect_refresh()

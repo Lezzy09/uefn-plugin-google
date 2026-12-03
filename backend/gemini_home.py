@@ -37,14 +37,20 @@ TOOLS_NOTE = (
 
 def listed_tools() -> list[str]:
     try:
-        from backend.agent.coding_agents.core_tools import CORE_TOOLS as core
+        try:
+            from backend.plugin_api import CORE_TOOLS as core
+        except ImportError:  # app older than backend.plugin_api
+            from backend.agent.coding_agents.core_tools import CORE_TOOLS as core
     except Exception:  # noqa: BLE001 - an older core
         core = _CORE_FALLBACK
     return [*core, *(t for t in _REACH_ALL if t not in core)]
 
 
 def home_root() -> Path:
-    from frontend.settings import default_app_data_dir
+    try:
+        from backend.plugin_api import default_app_data_dir
+    except ImportError:  # app older than backend.plugin_api
+        from frontend.settings import default_app_data_dir
 
     return default_app_data_dir() / "coding_agents" / "gemini_cli_home"
 

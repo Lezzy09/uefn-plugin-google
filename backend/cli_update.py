@@ -91,13 +91,19 @@ def should_heal_launch(*chunks: str) -> bool:
 
 
 def resolve_bin(override: str = "") -> str:
-    from backend.agent.coding_agents.base import which_cli
+    try:
+        from backend.plugin_api import which_cli
+    except ImportError:  # app older than backend.plugin_api
+        from backend.agent.coding_agents.base import which_cli
 
     return which_cli(_BIN, override)
 
 
 def stamp_path() -> Path:
-    from frontend.settings import default_app_data_dir
+    try:
+        from backend.plugin_api import default_app_data_dir
+    except ImportError:  # app older than backend.plugin_api
+        from frontend.settings import default_app_data_dir
 
     return default_app_data_dir() / "coding_agents" / "gemini_cli.json"
 
@@ -124,7 +130,10 @@ def status_text() -> str:
 
 def _env() -> dict[str, str]:
     try:
-        from frontend.ui_web.terminal.path_env import env_with_fresh_path, refresh_process_path
+        try:
+            from backend.plugin_api import env_with_fresh_path, refresh_process_path
+        except ImportError:  # app older than backend.plugin_api
+            from frontend.ui_web.terminal.path_env import env_with_fresh_path, refresh_process_path
 
         refresh_process_path()
         return env_with_fresh_path()
@@ -192,7 +201,10 @@ def read_cli_version(binary: str) -> str:
 
 
 def _npm_install() -> dict[str, Any]:
-    from backend.agent.coding_agents.base import which_cli
+    try:
+        from backend.plugin_api import which_cli
+    except ImportError:  # app older than backend.plugin_api
+        from backend.agent.coding_agents.base import which_cli
 
     npm = which_cli("npm") or which_cli("npm.cmd")
     if not npm:
@@ -257,7 +269,10 @@ def sandbox_skip_reason() -> str:
     sandboxed build moves off 4200.
     """
     try:
-        from frontend.ide_apply import auto_apply_skip_reason
+        try:
+            from backend.plugin_api import auto_apply_skip_reason
+        except ImportError:  # app older than backend.plugin_api
+            from frontend.ide_apply import auto_apply_skip_reason
     except Exception:
         return _panel_port_reason()
     try:

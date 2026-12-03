@@ -24,14 +24,20 @@ def _secret(name: str) -> str:
     key. Reading only the plain key answered "Google key required" to everyone whose keys are
     key accounts (every key added since accounts)."""
     try:
-        from backend.agent import accounts
+        try:
+            from backend.plugin_api import accounts
+        except ImportError:  # app older than backend.plugin_api
+            from backend.agent import accounts
 
         key = (accounts.account_key(name, accounts.pick_account(name)) or "").strip()
         if key:
             return key
     except Exception:
         pass
-    from backend.agent.secrets import get_key
+    try:
+        from backend.plugin_api import get_key
+    except ImportError:  # app older than backend.plugin_api
+        from backend.agent.secrets import get_key
 
     return get_key(name) or ""
 
@@ -46,7 +52,10 @@ def _google_reason(exc: urllib.error.HTTPError) -> str:
 
 
 def _persist(raw: bytes, *, prompt: str, gateway: str, model: str) -> dict[str, Any]:
-    from frontend.ui_web import generated_images as gen
+    try:
+        from backend.plugin_api import generated_images as gen
+    except ImportError:  # app older than backend.plugin_api
+        from frontend.ui_web import generated_images as gen
 
     try:
         chat = gen._chat_of_caller()  # the chat that asked: the picture is kept with it
@@ -65,7 +74,10 @@ def handle_complete(ctx: dict[str, Any]) -> dict[str, Any]:
     cfg, payload = _pair(ctx)
     prompt = str(cfg.get("prompt") or payload.get("prompt") or payload.get("text") or "")
     model = str(cfg.get("model") or payload.get("model") or "")
-    from backend.automations.llm_complete import complete_prompt
+    try:
+        from backend.plugin_api import complete_prompt
+    except ImportError:  # app older than backend.plugin_api
+        from backend.automations.llm_complete import complete_prompt
 
     return complete_prompt("gemini", prompt, model)
 
@@ -349,7 +361,10 @@ def _persist_video(raw: bytes, *, prompt: str, model: str) -> dict[str, Any]:
     """Keep the clip with the chat that asked (Ducky's generated media folder)."""
     import time
 
-    from frontend.ui_web import generated_images as gen
+    try:
+        from backend.plugin_api import generated_images as gen
+    except ImportError:  # app older than backend.plugin_api
+        from frontend.ui_web import generated_images as gen
 
     try:
         chat = gen._chat_of_caller()
@@ -433,7 +448,10 @@ def register_tools(api: Any) -> None:
         if output_dir:  # a workflow or Ducky's own picture tool called: it reads the JSON
             return info
         try:
-            from backend.tools.core.model_picture import model_picture
+            try:
+                from backend.plugin_api import model_picture
+            except ImportError:  # app older than backend.plugin_api
+                from backend.tools.core.model_picture import model_picture
 
             return [info, model_picture(str(out["path"]))]
         except Exception:  # an older host: the card still shows the picture from media_url

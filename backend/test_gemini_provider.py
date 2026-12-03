@@ -6,7 +6,10 @@ from typing import Any
 
 from google.genai import types
 
-from backend.agent.providers.base import ProviderMessage, StreamEventKind, ToolCallRequest
+try:
+    from backend.plugin_api import ProviderMessage, StreamEventKind, ToolCallRequest
+except ImportError:  # app older than backend.plugin_api
+    from backend.agent.providers.base import ProviderMessage, StreamEventKind, ToolCallRequest
 from backend.gemini_provider import GeminiProvider
 
 

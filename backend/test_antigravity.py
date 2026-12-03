@@ -230,7 +230,10 @@ def test_only_googles_signed_agy_runs_never_a_shim(monkeypatch, tmp_path) -> Non
     shim, real = tmp_path / "agy.cmd", tmp_path / "agy.exe"
     shim.write_text("@echo off")
     real.write_bytes(b"MZ")
-    from backend.agent.coding_agents import base
+    try:
+        from backend.plugin_api import base
+    except ImportError:  # app older than backend.plugin_api
+        from backend.agent.coding_agents import base
 
     monkeypatch.setattr(base, "which_cli", lambda name, override="": str(shim))
     monkeypatch.setattr(agy_cli, "managed_bin", lambda: real)

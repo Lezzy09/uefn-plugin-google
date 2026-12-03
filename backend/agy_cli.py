@@ -59,7 +59,10 @@ def resolve_bin(override: str = "") -> str:
     """Google's own Antigravity program, never a look-alike: a Google AI plan may only be used
     through Antigravity itself, so a shim named ``agy`` (or a custom path) that isn't
     Google-signed is skipped. Every launch, sign-in, sign-out and model list comes through here."""
-    from backend.agent.coding_agents.base import which_cli
+    try:
+        from backend.plugin_api import which_cli
+    except ImportError:  # app older than backend.plugin_api
+        from backend.agent.coding_agents.base import which_cli
 
     own = managed_bin()
     for path in (which_cli("agy", override), str(own) if own.is_file() else ""):
