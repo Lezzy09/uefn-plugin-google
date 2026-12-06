@@ -511,7 +511,7 @@ for raw in sys.stdin:
 '''
 
 
-def _fake_agy(monkeypatch, tmp_path, hangs: int):
+def _fake_agy(monkeypatch, tmp_path, hangs: int, idle_s: float = 5.0):
     """`agy acp` that goes silent ``hangs`` times (until cancelled), then answers. Returns a reader of
     the requests each run got, one list per run."""
     import functools
@@ -529,7 +529,7 @@ def _fake_agy(monkeypatch, tmp_path, hangs: int):
         return [sys.executable, str(script), str(log), str(hangs_file)]
 
     monkeypatch.setattr(aga, "build_acp_argv", argv)
-    monkeypatch.setattr(aga, "watch_stall", functools.partial(aga.watch_stall, idle_s=0.3, poll=0.02))
+    monkeypatch.setattr(aga, "watch_stall", functools.partial(aga.watch_stall, idle_s=idle_s, poll=0.02))
     monkeypatch.setattr(agy_cli, "resolve_bin", lambda override="": "agy")
     monkeypatch.setattr(aga, "prompt_dir", lambda conv_id: tmp_path)
 
@@ -570,6 +570,28 @@ def test_acp_turn_streams_thoughts_with_duration_and_full_tool_args(monkeypatch,
     assert not [m for m in run if m.get("method") == "session/set_config_option"]  # -low already says it
 
 
+def test_acp_session_gets_duckys_mcp_servers_with_this_chats_identity(monkeypatch, tmp_path) -> None:
+    """agy acp ignores ~/.gemini/config/mcp_config.json: Ducky's servers ride in session/new."""
+    host = tmp_path / "host_mcp.json"
+    host.write_text(json.dumps({"mcpServers": {
+        "uefn": {"command": "node", "args": ["bridge.mjs", "--x"], "env": {"DUCKY_CONV_ID": "chat1"}},
+        "remote": {"url": "http://x"}}}), encoding="utf-8")
+    assert aga.acp_mcp_servers(str(host)) == [{"name": "uefn", "command": "node", "args": ["bridge.mjs", "--x"],
+                                               "env": [{"name": "DUCKY_CONV_ID", "value": "chat1"}]}]
+    assert aga.acp_mcp_servers(str(tmp_path / "missing.json")) == []
+    runs = _fake_agy(monkeypatch, tmp_path, hangs=0)
+    assert _launch(session_id="", mcp_config_path=str(host)).ok
+    assert _req(runs()[0], "session/new")["params"]["mcpServers"][0]["name"] == "uefn"
+
+
+def test_acp_mcp_tool_names_are_unwrapped() -> None:
+    # Live agy 1.5.25: Ducky tools arrive as mcp_uefn_<tool>, deferred ones via ducky_call_tool.
+    assert aga._normalize_tool_name("mcp_uefn_workspace_edit_file") == "workspace_edit_file"
+    assert aga._unwrap_tool_call("ducky_call_tool", {"name": "workspace_read_file",
+                                                     "arguments": {"path": "a"}}) == ("workspace_read_file",
+                                                                                      {"path": "a"})
+
+
 def test_acp_effort_sets_thought_level_for_plain_models(monkeypatch, tmp_path) -> None:
     runs = _fake_agy(monkeypatch, tmp_path, hangs=0)
     assert _launch(session_id="", model="auto", env={"DUCKY_AGY_EFFORT": "xhigh"}).ok
@@ -580,7 +602,7 @@ def test_acp_effort_sets_thought_level_for_plain_models(monkeypatch, tmp_path) -
 
 
 def test_a_silent_agy_is_restarted_once_in_a_fresh_conversation(monkeypatch, tmp_path) -> None:
-    runs = _fake_agy(monkeypatch, tmp_path, hangs=1)
+    runs = _fake_agy(monkeypatch, tmp_path, hangs=1, idle_s=0.3)
     result = _launch()
     first, second = runs()
     assert result.ok
@@ -592,7 +614,7 @@ def test_a_silent_agy_is_restarted_once_in_a_fresh_conversation(monkeypatch, tmp
 
 
 def test_two_stalls_end_with_a_clear_error_never_a_third_run(monkeypatch, tmp_path) -> None:
-    runs = _fake_agy(monkeypatch, tmp_path, hangs=2)
+    runs = _fake_agy(monkeypatch, tmp_path, hangs=2, idle_s=0.3)
     result = _launch()
     assert not result.ok and result.error == aga.STALLED and len(runs()) == 2
 
@@ -600,7 +622,7 @@ def test_two_stalls_end_with_a_clear_error_never_a_third_run(monkeypatch, tmp_pa
 def test_the_persons_stop_is_never_retried(monkeypatch, tmp_path) -> None:
     import threading
 
-    runs = _fake_agy(monkeypatch, tmp_path, hangs=1)
+    runs = _fake_agy(monkeypatch, tmp_path, hangs=1, idle_s=0.3)
     stop = threading.Event()
     stop.set()
     result = _launch(cancel=stop)

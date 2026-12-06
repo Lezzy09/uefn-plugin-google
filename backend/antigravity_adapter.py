@@ -395,7 +395,7 @@ _FAIL_STATES = frozenset({"ERROR", "FAILED", "CANCELED", "CANCELLED"})
 
 def _normalize_tool_name(raw: str) -> str:
     name = (raw or "").strip()
-    for prefix in ("mcp__uefn__", "default_api:", "uefn:"):
+    for prefix in ("mcp__uefn__", "mcp_uefn_", "default_api:", "uefn:"):  # mcp_uefn_ = agy acp
         if name.startswith(prefix):
             name = name[len(prefix):]
     return name or "tool"
@@ -618,6 +618,9 @@ def _unwrap_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
                 inner = {} if inner is None else {"raw": inner}
             display = f"{server}/{tool_name}" if server and server != "uefn" else _normalize_tool_name(tool_name)
             return display, dict(inner)
+    if name == "ducky_call_tool" and isinstance(args, dict) and str(args.get("name") or "").strip():
+        inner = args.get("arguments")
+        return _normalize_tool_name(str(args["name"])), dict(inner) if isinstance(inner, dict) else {}
     return name, args
 
 
@@ -1323,6 +1326,27 @@ def _cfg(settings: Any = None) -> dict[str, Any]:
         return {}
 
 
+def acp_mcp_servers(host_config_path: str) -> list[dict[str, Any]]:
+    """Ducky's MCP servers as ACP ``session/new`` ``mcpServers``. ``agy acp`` never reads
+    ``~/.gemini/config/mcp_config.json`` (Dec 2026, agy 1.5.25), and a per-session list carries
+    this chat's own identity env, so no shared file and no race between chats."""
+    try:
+        servers = json.loads(Path(host_config_path).read_text(encoding="utf-8")).get("mcpServers") or {}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+    out: list[dict[str, Any]] = []
+    for name, server in servers.items() if isinstance(servers, dict) else ():
+        if not isinstance(server, dict) or not server.get("command"):
+            continue  # ponytail: stdio only; Ducky's servers are all stdio
+        out.append({
+            "name": str(name),
+            "command": str(server["command"]),
+            "args": [str(a) for a in server.get("args") or []],
+            "env": [{"name": str(k), "value": str(v)} for k, v in (server.get("env") or {}).items()],
+        })
+    return out
+
+
 def _refuse_permission(method: str, params: dict[str, Any]) -> dict[str, Any]:
     if method != "session/request_permission":
         raise AcpMethodNotFound(f"Unsupported ACP client method: {method}")
@@ -1333,7 +1357,7 @@ def _refuse_permission(method: str, params: dict[str, Any]) -> dict[str, Any]:
 def acp_turn(*, binary: str, cwd: str, env: dict[str, str], conv_id: str, run_id: str, push: Any,
              model: str, effort: str, prompt_text: str, session_id: str, auto_approve: bool, add_dir: str,
              extra_dirs: list[str], extra_args: str, cancel: threading.Event | None,
-             timeout_s: float) -> CodingAgentLaunchResult:
+             timeout_s: float, mcp_servers: list[dict[str, Any]] | None = None) -> CodingAgentLaunchResult:
     """One turn on Google's ``agy acp``: thoughts, full tool args and usage stream live."""
     state = AgyStream(conv_id, run_id, push, model=model)
     stop = threading.Event()
@@ -1359,9 +1383,10 @@ def acp_turn(*, binary: str, cwd: str, env: dict[str, str], conv_id: str, run_id
         }, deadline=short())
         where = str(Path(cwd).resolve()) if cwd else os.getcwd()
         if sid:
-            client.request("session/resume", {"sessionId": sid, "cwd": where, "mcpServers": []}, deadline=short())
+            client.request("session/resume", {"sessionId": sid, "cwd": where, "mcpServers": mcp_servers or []},
+                           deadline=short())
         else:
-            sid = str(client.request("session/new", {"cwd": where, "mcpServers": []},
+            sid = str(client.request("session/new", {"cwd": where, "mcpServers": mcp_servers or []},
                                      deadline=short()).get("sessionId") or "")
             if not sid:
                 raise AcpProtocolError("Antigravity session/new returned no sessionId")
@@ -1447,7 +1472,8 @@ class AntigravityAdapter:
                                                error=agy_cli.install_status() or "Antigravity could not be installed.")
         child_env = dict(env or {})
         effort = str(child_env.pop(_EFFORT_ENV, "") or "")
-        run_env = {**child_env, **(merge_mcp(mcp_config_path) if mcp_config_path else {})}
+        run_env = child_env
+        mcp_servers = acp_mcp_servers(mcp_config_path) if mcp_config_path else []
         folder = prompt_dir(conv_id)
         img_suffix, img_dirs = _image_prompt_suffix(image_paths, conv_id)
         full_prompt = prompt + img_suffix
@@ -1459,7 +1485,7 @@ class AntigravityAdapter:
                            model=model, effort=effort, session_id=sid, auto_approve=auto,
                            prompt_text=build_prompt(folder, system_prompt, note + full_prompt, resumed=bool(sid)),
                            add_dir=str(folder), extra_dirs=img_dirs, extra_args=extra_args, cancel=cancel,
-                           timeout_s=timeout_s)
+                           timeout_s=timeout_s, mcp_servers=mcp_servers)
             tails[:] = [str(getattr(out, "output_tail", "") or "")]
             return out
 
