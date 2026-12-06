@@ -9,6 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import cli_update
 from cli_update import (
     hidden_run_kwargs,

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -129,6 +130,41 @@ def shared_server(server: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str
     return block, proc_env
 
 
+_MCP_LOCK = threading.Lock()
+
+
+def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
+    """Write ``target`` atomically with Windows retry on brief sharing conflicts."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2)
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=target.name + ".",
+            suffix=".ducky.tmp",
+            delete=False,
+        ) as stream:
+            tmp = Path(stream.name)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp, target)
+                tmp = None
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                    raise
+                time.sleep(0.01 * (2**attempt))
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def merge_mcp(host_config_path: str, target: Path | None = None) -> dict[str, str]:
     """Put Ducky's ``uefn`` server in agy's config (the person's other servers stay); returns
     the env this chat's agy process needs. The file is only rewritten when it changes."""
@@ -141,21 +177,19 @@ def merge_mcp(host_config_path: str, target: Path | None = None) -> dict[str, st
         return {}
     block, proc_env = shared_server(server)
     target = target or mcp_config_file()
-    try:
-        current = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(current, dict):
+    with _MCP_LOCK:
+        try:
+            current = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(current, dict):
+                current = {}
+        except (OSError, ValueError):
             current = {}
-    except (OSError, ValueError):
-        current = {}
-    mine = current.setdefault("mcpServers", {})
-    if not isinstance(mine, dict):
-        current["mcpServers"] = mine = {}
-    if mine.get("uefn") != block:
-        mine["uefn"] = block
-        target.parent.mkdir(parents=True, exist_ok=True)
-        part = target.with_suffix(".ducky.tmp")
-        part.write_text(json.dumps(current, indent=2), encoding="utf-8")
-        os.replace(part, target)
+        mine = current.setdefault("mcpServers", {})
+        if not isinstance(mine, dict):
+            current["mcpServers"] = mine = {}
+        if mine.get("uefn") != block:
+            mine["uefn"] = block
+            _atomic_write_json(target, current)
     return proc_env
 
 
@@ -212,31 +246,464 @@ def _num(d: dict[str, Any], *keys: str) -> int:
     return 0
 
 
-class AgyStream:
-    """agy's stream-json, as agy prints it:
-    ``{"event":"init","conversation_id":…}`` →
-    ``{"event":"step_update","step_update":{step_index, state ACTIVE|DONE, step_type
-    agent_response (text_delta) | tool (tool_name, tool_info{parameters, output}) | user_input}}``…
-    → ``{"event":"result","result":{conversation_id, status, response, usage}}``."""
+_IGNORED_STEP_TYPES = frozenset({
+    "user_input",
+    "system_message",
+    "system",
+    "ephemeral_message",
+    "conversation_history",
+    "checkpoint",
+    "context_checkpoint",
+    "metadata",
+    "init",
+    "result",
+    "noop",
+})
+_THOUGHT_STEP_TYPES = frozenset({
+    "agent_thought",
+    "thought",
+    "thinking",
+    "reasoning",
+    "planner_thought",
+})
+_RESPONSE_STEP_TYPES = frozenset({
+    "agent_response",
+    "planner_response",
+    "assistant_response",
+    "model_response",
+    "text",
+})
+_TOOL_STEP_TYPES = frozenset({
+    "tool",
+    "tool_call",
+    "tool_use",
+    "mcp_tool",
+    "mcp_tool_call",
+    "command",
+    "command_execution",
+    "file_read",
+    "file_write",
+    "file_edit",
+    "code_action",
+    "web_search",
+    "browser_action",
+})
+_DONE_STATES = frozenset({"DONE", "COMPLETED", "COMPLETE", "SUCCESS", "ERROR", "FAILED", "CANCELED", "CANCELLED"})
+_FAIL_STATES = frozenset({"ERROR", "FAILED", "CANCELED", "CANCELLED"})
 
-    def __init__(self, conv_id: str, run_id: str, push: Any) -> None:
+
+def _normalize_tool_name(raw: str) -> str:
+    name = (raw or "").strip()
+    for prefix in ("mcp__uefn__", "default_api:", "uefn:"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name or "tool"
+
+
+def _parse_tool_args(step: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
+    raw: Any = None
+    for container in (info, step):
+        for key in ("parameters", "arguments", "args", "input"):
+            val = container.get(key)
+            if val is not None and val != "" and val != {}:
+                raw = val
+                break
+        if raw is not None:
+            break
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+        return {"raw": text} if text else {}
+    return {"raw": raw} if raw is not None else {}
+
+
+def _flatten_tool_output(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            elif isinstance(item, str):
+                parts.append(item)
+        if parts:
+            return "\n".join(parts)
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(value)
+    if isinstance(value, dict):
+        content = value.get("content")
+        if isinstance(content, (list, str)):
+            flat = _flatten_tool_output(content)
+            if flat:
+                return flat
+        for key in ("text", "output", "result", "message", "error"):
+            v = value.get(key)
+            if isinstance(v, str) and v.strip():
+                return v
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(value)
+    return str(value)
+
+
+def _extract_tool_result(step: dict[str, Any], info: dict[str, Any]) -> str:
+    for container in (info, step):
+        for key in ("output", "result", "response", "error"):
+            val = container.get(key)
+            if val is not None and val != "":
+                text = _flatten_tool_output(val)
+                if text:
+                    return truncate_tool_result(text)
+    return ""
+
+
+def _duration_ms_from_step(step: dict[str, Any], info: dict[str, Any]) -> int:
+    for container in (info, step):
+        for key in ("duration_ms", "durationMs", "elapsed_ms", "elapsedMs"):
+            val = container.get(key)
+            try:
+                ms = int(round(float(val)))
+            except (TypeError, ValueError):
+                continue
+            if ms > 0:
+                return ms
+    return 0
+
+
+def _unwrap_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Unwrap agy's generic ``call_mcp_tool`` wrapper so Ducky shows the real tool name
+    (e.g. ``workspace_edit_file``) and its real arguments, enabling file-edit diff cards."""
+    if name == "call_mcp_tool" and isinstance(args, dict):
+        tool_name = str(args.get("ToolName") or args.get("tool_name") or "").strip()
+        server = str(args.get("ServerName") or args.get("server_name") or "").strip()
+        if tool_name:
+            inner = args.get("Arguments") if "Arguments" in args else args.get("arguments")
+            if isinstance(inner, str):
+                text = inner.strip()
+                if text.startswith("{"):
+                    try:
+                        parsed = json.loads(text)
+                        inner = parsed if isinstance(parsed, dict) else {"raw": text}
+                    except ValueError:
+                        inner = {"raw": text}
+                else:
+                    inner = {"raw": text} if text else {}
+            elif not isinstance(inner, dict):
+                inner = {} if inner is None else {"raw": inner}
+            display = f"{server}/{tool_name}" if server and server != "uefn" else _normalize_tool_name(tool_name)
+            return display, dict(inner)
+    return name, args
+
+
+def _status_from_internal_tool(name: str, args: dict[str, Any]) -> str | None:
+    """Turn agy's internal UI-status tools into Ducky status lines instead of noisy tool cards."""
+    if name == "update_focus":
+        focus = str(args.get("focus") or "").strip()
+        return focus or ""
+    if name == "update_steps":
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return ""
+        total = 0
+        done = 0
+        current = ""
+        for row in steps:
+            if not isinstance(row, dict):
+                continue
+            total += 1
+            st = str(row.get("status") or "").lower()
+            if st == "done":
+                done += 1
+            elif st == "in_progress" and not current:
+                current = str(row.get("title") or "").strip()
+        if total == 0:
+            return ""
+        if done >= total:
+            return f"Plan complete ({done}/{total})"
+        return f"Plan {done}/{total} · {current}" if current else f"Plan {done}/{total}"
+    return None
+
+
+def _is_tool_step(kind: str, step: dict[str, Any], info: dict[str, Any]) -> bool:
+    if kind in _IGNORED_STEP_TYPES or kind in _THOUGHT_STEP_TYPES or kind in _RESPONSE_STEP_TYPES:
+        return False
+    if kind in _TOOL_STEP_TYPES:
+        return True
+    if str(step.get("tool_name") or info.get("name") or info.get("tool_name") or "").strip():
+        return True
+    return any(
+        info.get(k) not in (None, "", {}, [])
+        for k in ("parameters", "arguments", "args", "input", "output", "result", "error")
+    )
+
+
+class AgyStream:
+    """Parses ``agy -p --output-format stream-json`` into Ducky's live panel events and
+    persisted block format (matching Claude Code / Codex 1:1):
+
+    - Live stream: ``text_delta``, ``thinking``, ``status``, positionally paired ``tool`` / ``tool_done``
+    - Persisted ``blocks``: interleaved ``thinking``, ``text``, and ``tool_call`` blocks
+      (with ``arguments``, ``started``, ``duration_ms``, ``result: {ok, data, hint}``, ``status``,
+      and ``file_edit``), while ``trailing_text()`` holds the final reply after the last tool.
+    """
+
+    _FLUSH_CHARS = 400
+    _FLUSH_SECS = 0.12
+
+    def __init__(self, conv_id: str, run_id: str, push: Any, *, model: str = "") -> None:
         self.conv_id, self.run_id, self.push = conv_id, run_id, push
+        self.model = (model or "").strip()
         self.text_parts: list[str] = []
+        self.final_text = ""
         self.blocks: list[dict[str, Any]] = []
+        self._seg_text: list[str] = []
+        self._seg_thinking: list[str] = []
         self.session_id = ""
         self.error_text = ""
-        self.usage: dict[str, int] = {}
+        self.usage: dict[str, Any] = {}
+        # Active tools keyed by step_index; kept in sync with _open for watch_stall.
         self._open: dict[str, str] = {}
+        self._tools: dict[str, dict[str, Any]] = {}
         self._closed: set[str] = set()
+        # Positional chip queue (the panel pairs one open `tool` chip with the next `tool_done`).
+        self._shown_tool: str | None = None
+        self._tool_queue: list[str] = []
+        # Per-step delta tracking so non-delta DONE snapshots neither duplicate nor go blank.
+        self._delta_text_steps: set[str] = set()
+        self._delta_thought_steps: set[str] = set()
+        self._last_text_step = ""
+        # Delta coalescing so rapid token deltas never saturate the WebView message pump.
+        self._delta_buf: list[str] = []
+        self._delta_kind = "text_delta"
+        self._delta_last_flush = 0.0
+        self._tool_turn_count = 0
+        self._last_step_context_tokens = 0
+        self._last_status = ""
         self.last_seen = time.monotonic()
 
     def _emit(self, event: dict[str, Any]) -> None:
-        self.push({**event, "conv_id": self.conv_id, "run_id": self.run_id})
+        payload = {**event, "conv_id": self.conv_id}
+        if self.run_id:
+            payload["run_id"] = self.run_id
+        self.push(payload)
 
-    def _text(self, chunk: str) -> None:
-        if chunk:
-            self.text_parts.append(chunk)
-            self._emit({"type": "assistant_delta", "text": chunk})
+    # ── delta coalescing ────────────────────────────────────────────────
+
+    def _queue_delta(self, kind: str, text: str) -> None:
+        if not text:
+            return
+        if kind != self._delta_kind:
+            self.flush_stream()
+            self._delta_kind = kind
+        self._delta_buf.append(text)
+        now = time.monotonic()
+        if (
+            sum(len(t) for t in self._delta_buf) >= self._FLUSH_CHARS
+            or now - self._delta_last_flush >= self._FLUSH_SECS
+        ):
+            self.flush_stream()
+
+    def flush_stream(self) -> None:
+        """Push buffered text/thinking as one event (ordering-safe before tools)."""
+        if not self._delta_buf:
+            self._delta_last_flush = time.monotonic()
+            return
+        text = "".join(self._delta_buf)
+        self._delta_buf = []
+        self._delta_last_flush = time.monotonic()
+        self._emit({"type": self._delta_kind, "text": text})
+
+    def _text(self, chunk: str, *, step_id: str = "") -> None:
+        if not chunk:
+            return
+        if step_id and self._last_text_step and step_id != self._last_text_step:
+            if self.text_parts and not self.text_parts[-1].endswith("\n"):
+                self.text_parts.append("\n\n")
+            if self._seg_text and not self._seg_text[-1].endswith("\n"):
+                self._seg_text.append("\n\n")
+                self._queue_delta("text_delta", "\n\n")
+        if step_id:
+            self._last_text_step = step_id
+        self.text_parts.append(chunk)
+        self._seg_text.append(chunk)
+        self._queue_delta("text_delta", chunk)
+
+    def _thinking(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._seg_thinking.append(chunk)
+        self._queue_delta("thinking", chunk)
+
+    # ── persisted blocks (Claude Code / Codex 1:1 format) ───────────────
+
+    def _flush_segments(self) -> None:
+        """Move buffered reasoning/narration into blocks before a tool call."""
+        thinking = "".join(self._seg_thinking).strip()
+        if thinking:
+            self.blocks.append({"type": "thinking", "text": thinking})
+        self._seg_thinking = []
+        text = "".join(self._seg_text).strip()
+        if text:
+            self.blocks.append({"type": "text", "text": text})
+        self._seg_text = []
+
+    def trailing_text(self) -> str:
+        """Narration after the last tool call — the turn's final answer text."""
+        return "".join(self._seg_text).strip()
+
+    def finalize_blocks(self) -> list[dict[str, Any]]:
+        """Persist trailing thinking; trailing text stays out as message content."""
+        self.flush_stream()
+        thinking = "".join(self._seg_thinking).strip()
+        if thinking:
+            self.blocks.append({"type": "thinking", "text": thinking})
+            self._seg_thinking = []
+        return self.blocks
+
+    # ── positional tool chip pairing ────────────────────────────────────
+
+    def _push_tool_start(self, tool_id: str) -> None:
+        self.flush_stream()
+        info = self._tools.get(tool_id) or {}
+        name = str(info.get("name") or "tool")
+        args = info.get("arguments") if isinstance(info.get("arguments"), dict) else {}
+        self._emit(
+            {
+                "type": "tool",
+                "text": f"⚙ {name}",
+                "tool": {"name": name, "arguments": args, "status": "pending"},
+            }
+        )
+        self._shown_tool = tool_id
+
+    def _push_tool_done(
+        self,
+        tool_id: str,
+        *,
+        failed: bool,
+        result_text: str,
+        explicit_ms: int = 0,
+    ) -> None:
+        self.flush_stream()
+        info = self._tools.pop(tool_id, None) or {}
+        self._open.pop(tool_id, None)
+        name = str(info.get("name") or "tool")
+        args = info.get("arguments") if isinstance(info.get("arguments"), dict) else {}
+        started = float(info.get("started_at") or 0.0)
+        ended = float(info.get("ended_at") or 0.0) or time.monotonic()
+        if explicit_ms > 0:
+            ms = explicit_ms
+        elif started > 0:
+            ms = max(1, int(round((ended - started) * 1000)))
+        else:
+            ms = 0
+        status = "error" if failed else "success"
+        tool_payload: dict[str, Any] = {
+            "name": name,
+            "arguments": args,
+            "status": status,
+            "durationMs": ms,
+            "result": result_text,
+            "hint": "",
+        }
+        if not failed:
+            try:
+                try:
+                    from backend.plugin_api import file_edit_meta_for_stream
+                except ImportError:  # app older than backend.plugin_api
+                    from frontend.ui_web.verse_editor.agent_sync import file_edit_meta_for_stream
+
+                file_edit = file_edit_meta_for_stream(name, args, result_text)
+                if file_edit:
+                    tool_payload["fileEdit"] = file_edit
+            except Exception:
+                pass
+        block: dict[str, Any] = {
+            "type": "tool_call",
+            "id": tool_id,
+            "name": name,
+            "arguments": args,
+            "started": float(info.get("started_wall") or 0.0),
+            "duration_ms": ms,
+            "result": {"ok": not failed, "data": result_text, "hint": ""},
+            "status": status,
+        }
+        if "fileEdit" in tool_payload:
+            block["file_edit"] = tool_payload["fileEdit"]
+        self.blocks.append(block)
+        self._emit(
+            {
+                "type": "tool_done",
+                "text": f"⚙ {name} · {status}" + (f" · {ms}ms" if ms else ""),
+                "success": not failed,
+                "tool": tool_payload,
+            }
+        )
+
+    def _resolve_tool(
+        self,
+        tool_id: str,
+        *,
+        failed: bool,
+        result_text: str,
+        explicit_ms: int = 0,
+    ) -> None:
+        if tool_id == self._shown_tool:
+            self._push_tool_done(tool_id, failed=failed, result_text=result_text, explicit_ms=explicit_ms)
+            self._shown_tool = None
+            self._show_next_queued()
+        elif tool_id in self._tool_queue and tool_id in self._tools:
+            self._tools[tool_id]["held"] = (failed, result_text, explicit_ms)
+            self._tools[tool_id]["ended_at"] = time.monotonic()
+            self._open.pop(tool_id, None)
+
+    def _show_next_queued(self) -> None:
+        """Open the next queued chip; close it at once when its result already arrived."""
+        while self._shown_tool is None and self._tool_queue:
+            tool_id = self._tool_queue.pop(0)
+            if tool_id not in self._tools:
+                continue
+            self._push_tool_start(tool_id)
+            held = self._tools.get(tool_id, {}).get("held")
+            if held:
+                self._push_tool_done(tool_id, failed=held[0], result_text=held[1], explicit_ms=held[2])
+                self._shown_tool = None
+
+    def finish_unresolved_tools(self, *, cancelled: bool) -> None:
+        """Close any chips still open when the turn ends so nothing spins forever."""
+        self.flush_stream()
+        note = "Cancelled before the tool finished." if cancelled else "Turn ended before the tool reported a result."
+        leftovers = ([self._shown_tool] if self._shown_tool else []) + list(self._tool_queue)
+        self._tool_queue = []
+        for tool_id in leftovers:
+            if tool_id is None or tool_id not in self._tools:
+                continue
+            if tool_id != self._shown_tool:
+                self._push_tool_start(tool_id)
+            held = self._tools[tool_id].get("held")
+            if held:
+                failed, text, explicit_ms = held
+            else:
+                failed, text, explicit_ms = True, note, 0
+            self._push_tool_done(tool_id, failed=failed, result_text=text, explicit_ms=explicit_ms)
+            self._shown_tool = None
+        self._open.clear()
+
+    # ── event ingestion ─────────────────────────────────────────────────
 
     def on_line(self, line: str) -> None:
         self.last_seen = time.monotonic()
@@ -251,6 +718,13 @@ class AgyStream:
         sid = str(data.get("conversation_id") or body.get("conversation_id") or "")
         if sid and et in ("init", "result"):
             self.session_id = sid
+        model = str(body.get("model") or data.get("model") or "").strip()
+        if model:
+            self.model = model
+        if et == "init":
+            label = f"Antigravity initialized · {self.model}" if self.model else "Antigravity initialized…"
+            self._emit({"type": "status", "text": label})
+            return
         if et == "step_update":
             self._step(body)
         elif et == "error":
@@ -258,44 +732,179 @@ class AgyStream:
             msg = err.get("message") if isinstance(err, dict) else err
             self.error_text = str(msg or data.get("message") or "").strip() or self.error_text
         elif et == "result":
+            self.flush_stream()
             usage = body.get("usage")
             if isinstance(usage, dict):
-                self.usage = {"input_tokens": _num(usage, "input_tokens"),
-                              "output_tokens": _num(usage, "output_tokens"),
-                              "cache_read_tokens": _num(usage, "cache_read_tokens")}
-            if str(body.get("status") or "SUCCESS").upper() not in ("SUCCESS", "OK", "DONE"):
+                self._ingest_usage(usage, body)
+            status = str(body.get("status") or "SUCCESS").upper()
+            if status not in ("SUCCESS", "OK", "DONE"):
                 err = body.get("error")
                 msg = err.get("message") if isinstance(err, dict) else err
                 self.error_text = str(msg or body.get("message") or f"Antigravity stopped: {body.get('status')}")
             resp = body.get("response") if body is not data else data.get("result")
-            if isinstance(resp, str) and resp.strip() and not self.text_parts:
-                self._text(resp.strip())
+            if isinstance(resp, str) and resp.strip():
+                self.final_text = resp.strip()
+                if not self.text_parts:
+                    self._text(self.final_text)
+                    self.flush_stream()
+            if not self.error_text:
+                self._emit({"type": "status", "text": "Finishing up"})
+
+    def _ingest_step_usage(self, usage: Any) -> None:
+        if not isinstance(usage, dict) or not usage:
+            return
+        inp = _num(usage, "input_tokens", "prompt_tokens")
+        cache_read = _num(usage, "cache_read_tokens", "cached_input_tokens", "cache_read_input_tokens")
+        cache_write = _num(usage, "cache_write_tokens", "cache_creation_input_tokens")
+        window = inp + cache_read + cache_write
+        if window > 0:
+            self._last_step_context_tokens = window
+
+    def _ingest_usage(self, usage: dict[str, Any], body: dict[str, Any]) -> None:
+        inp = _num(usage, "input_tokens", "prompt_tokens")
+        out = _num(usage, "output_tokens", "completion_tokens")
+        cache_read = _num(usage, "cache_read_tokens", "cached_input_tokens", "cache_read_input_tokens")
+        cache_write = _num(usage, "cache_write_tokens", "cache_creation_input_tokens")
+        num_turns = _num(body, "num_turns", "turns") or max(1, self._tool_turn_count + 1)
+        if self._last_step_context_tokens > 0:
+            context_tokens = self._last_step_context_tokens
+        else:
+            try:
+                try:
+                    from backend.plugin_api import estimate_context_window_tokens
+                except ImportError:
+                    from frontend.ui_web.token_usage import estimate_context_window_tokens
+
+                context_tokens = estimate_context_window_tokens(
+                    inp, cache_read, cache_write, num_turns=num_turns
+                )
+            except Exception:
+                context_tokens = max(inp, cache_read)
+        payload: dict[str, Any] = {
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "context_tokens": context_tokens,
+            "cost_usd": None,
+            "num_turns": num_turns,
+            "model": self.model,
+        }
+        limit = _num(usage, "context_window", "context_limit") or _num(body, "context_window", "context_limit")
+        if limit:
+            payload["context_limit"] = limit
+        self.usage = payload
 
     def _step(self, step: dict[str, Any]) -> None:
         sid = str(step.get("step_index", ""))
-        kind = str(step.get("step_type") or "").lower()
-        state = str(step.get("state") or "").upper()
-        if kind == "user_input":
-            return
-        if kind == "agent_response":
-            self._text(str(step.get("text_delta") or ""))  # streamed: every update carries the next piece
-            return
+        kind = str(step.get("step_type") or "").strip().lower()
+        state = str(step.get("state") or "").strip().upper()
         info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
-        name = str(step.get("tool_name") or info.get("name") or kind or "step")
-        if sid in self._closed:  # agy may repeat a finished step's last update
+
+        # Always skip control/system steps so they never show up as fake 0ms tool cards.
+        if kind in _IGNORED_STEP_TYPES:
             return
-        if sid not in self._open:
-            args = info.get("parameters") or {}
-            self._open[sid] = name
-            self._emit({"type": "tool_start", "tool": {"id": sid or name, "name": name,
-                                                       "args": args if isinstance(args, dict) else {"raw": args}}})
-        if state in ("DONE", "ERROR", "FAILED", "CANCELED", "CANCELLED"):
-            name = self._open.pop(sid, name)
-            self._closed.add(sid)
-            ok = state == "DONE"
-            result = truncate_tool_result(str(info.get("output") or info.get("error") or step.get("error") or ""))
-            self.blocks.append({"type": "tool", "name": name, "id": sid, "result": result, "ok": ok})
-            self._emit({"type": "tool_done", "success": ok, "tool": {"id": sid or name, "name": name, "result": result}})
+
+        # Reasoning / thought steps (streamed as thinking, persisted as thinking blocks).
+        if kind in _THOUGHT_STEP_TYPES:
+            delta = str(
+                step.get("thinking_delta")
+                or step.get("thought_delta")
+                or step.get("text_delta")
+                or ""
+            )
+            if delta:
+                if sid:
+                    self._delta_thought_steps.add(sid)
+                self._thinking(delta)
+            elif state in _DONE_STATES and sid not in self._delta_thought_steps:
+                full = str(step.get("thinking") or step.get("thought") or step.get("text") or "").strip()
+                if full:
+                    self._thinking(full)
+            return
+
+        # Assistant response steps (may also carry thinking_delta alongside text_delta).
+        if kind in _RESPONSE_STEP_TYPES:
+            self._ingest_step_usage(step.get("usage"))
+            thought_delta = str(step.get("thinking_delta") or step.get("thought_delta") or "")
+            if thought_delta:
+                self._thinking(thought_delta)
+            delta = str(step.get("text_delta") or "")
+            if delta:
+                if sid:
+                    self._delta_text_steps.add(sid)
+                self._text(delta, step_id=sid)
+            elif state in _DONE_STATES and sid not in self._delta_text_steps:
+                full = str(step.get("text") or step.get("response") or "")
+                if full:
+                    self._text(full, step_id=sid)
+            return
+
+        # Ignore unknown non-tool metadata steps (prevents empty `{}` / `0ms` ghost cards).
+        if not _is_tool_step(kind, step, info):
+            return
+
+        raw_name = str(step.get("tool_name") or info.get("name") or info.get("tool_name") or kind or "tool")
+        name = _normalize_tool_name(raw_name)
+        tool_id = sid or f"tool-{len(self._tools) + len(self._closed)}"
+        if tool_id in self._closed:  # agy may repeat a finished step's last update
+            return
+
+        args = _parse_tool_args(step, info)
+        name, args = _unwrap_tool_call(name, args)
+
+        internal_status = _status_from_internal_tool(name, args)
+        if internal_status is not None:
+            if internal_status and internal_status != self._last_status:
+                self._last_status = internal_status
+                self._emit({"type": "status", "text": internal_status})
+            if state in _DONE_STATES:
+                self._closed.add(tool_id)
+            return
+
+        if tool_id not in self._tools:
+            # Flush any preceding thinking/narration into blocks so tools break out cleanly.
+            self.flush_stream()
+            self._flush_segments()
+            self._tool_turn_count += 1
+            self._open[tool_id] = name
+            self._tools[tool_id] = {
+                "name": name,
+                "arguments": args,
+                "started_at": time.monotonic(),
+                "started_wall": time.time(),
+            }
+            if self._shown_tool is None:
+                self._push_tool_start(tool_id)
+            else:
+                self._tool_queue.append(tool_id)
+        else:
+            # Merge richer tool name / late-arriving parameters on subsequent ACTIVE/DONE updates.
+            entry = self._tools[tool_id]
+            upgraded_mcp = entry.get("name") == "call_mcp_tool" and name != "call_mcp_tool"
+            if name and (not entry.get("name") or entry.get("name") in ("tool", "call_mcp_tool")):
+                entry["name"] = name
+                self._open[tool_id] = name
+            if upgraded_mcp:
+                entry["arguments"] = args
+            elif args:
+                existing = entry.get("arguments")
+                if not isinstance(existing, dict) or not existing:
+                    entry["arguments"] = args
+                else:
+                    entry["arguments"] = {**existing, **args}
+
+        if state in _DONE_STATES:
+            self._closed.add(tool_id)
+            failed = state in _FAIL_STATES or bool(info.get("is_error") or step.get("is_error"))
+            result_text = _extract_tool_result(step, info)
+            explicit_ms = _duration_ms_from_step(step, info)
+            self._resolve_tool(
+                tool_id,
+                failed=failed,
+                result_text=result_text,
+                explicit_ms=explicit_ms,
+            )
 
 
 def _cfg(settings: Any = None) -> dict[str, Any]:
@@ -362,18 +971,29 @@ class AntigravityAdapter:
                                                                   resumed=bool(sid)),
                               model=model, extra_args=extra_args, auto_approve=auto, add_dir=str(folder),
                               session_id=sid)
-            state = AgyStream(conv_id, run_id, push)
+            state = AgyStream(conv_id, run_id, push, model=model)
             stop = threading.Event()
             stalled = watch_stall(state, stop, cancel)
             proc = run_streaming_process(argv=argv, cwd=cwd, env_extra=run_env, conv_id=conv_id,
                                          on_line=state.on_line, timeout_s=timeout_s, cancel=stop, stdin_data="")
             stop.set()
-            reply = "".join(state.text_parts).strip()
+            state.finish_unresolved_tools(cancelled=bool(proc.cancelled or (cancel is not None and cancel.is_set())))
+            blocks = state.finalize_blocks()
+            streamed_all = "".join(state.text_parts).strip()
+            reply = state.trailing_text() or ("" if blocks else (streamed_all or state.final_text))
             tails[:] = [proc.stderr_tail or "", proc.raw_tail or "", state.error_text]
-            out = finalize_cli_turn(proc=proc, reply=reply, streamed=bool(reply) or bool(state.blocks),
-                                    blocks=state.blocks, session_id=sid, new_session=state.session_id or sid,
+            out = finalize_cli_turn(proc=proc, reply=reply, streamed=bool(streamed_all) or bool(blocks),
+                                    blocks=blocks, session_id=sid, new_session=state.session_id or sid,
                                     usage=state.usage, agent_label=LABEL, timeout_s=timeout_s,
                                     error_text=state.error_text, stale_session_markers=STALE_SESSION_MARKERS)
+            if state.usage and not getattr(out, "usage", None):
+                out.usage = state.usage
+            # Antigravity stdout is NDJSON: never show raw JSON lines as a fallback reply.
+            out.output_tail = ""
+            raw_tail = str(getattr(proc, "raw_tail", "") or "")
+            if raw_tail and out.error == raw_tail:
+                rc = getattr(proc, "returncode", None)
+                out.error = f"{LABEL} stopped without a reply (exit code {rc})."
             out.stalled = stalled.is_set()  # type: ignore[attr-defined]
             return out
 
