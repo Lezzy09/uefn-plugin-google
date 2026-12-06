@@ -37,6 +37,7 @@ except ImportError:  # app older than backend.plugin_api
     from backend.agent.coding_agents.settings_helpers import coding_agent_cfg
 
 from . import agy_cli
+from .native_tools import normalize_native_tool, seed_before_edit
 
 AGENT_ID = "antigravity"
 LABEL = "Antigravity"
@@ -94,6 +95,8 @@ def watch_stall(state: "AgyStream", stop: threading.Event, user_cancel: threadin
                 active_tool = next(iter(state._open.values()), "")
                 if active_tool:
                     msg = f"Waiting on {active_tool} ({int(elapsed)}s)…"
+                elif state._last_status:  # the phase update_focus / update_steps last named
+                    msg = f"{state._last_status} ({int(elapsed)}s)…"
                 else:
                     msg = f"Waiting on Antigravity ({int(elapsed)}s)…"
                 try:
@@ -903,7 +906,11 @@ class AgyStream:
             self._ingest_step_usage(step.get("usage"))
             thought_delta = str(step.get("thinking_delta") or step.get("thought_delta") or "")
             if thought_delta:
+                if sid:
+                    self._delta_thought_steps.add(sid)
                 self._thinking(thought_delta)
+            elif state in _DONE_STATES and sid not in self._delta_thought_steps:
+                self._thinking(str(step.get("thinking") or step.get("thought") or "").strip())
             delta = str(step.get("text_delta") or "")
             if delta:
                 if sid:
@@ -927,6 +934,7 @@ class AgyStream:
 
         args = _parse_tool_args(step, info)
         name, args = _unwrap_tool_call(name, args)
+        name, args = normalize_native_tool(name, args)
 
         internal_status = _status_from_internal_tool(name, args)
         if internal_status is not None:
@@ -968,6 +976,11 @@ class AgyStream:
                     entry["arguments"] = args
                 else:
                     entry["arguments"] = {**existing, **args}
+            entry["name"], entry["arguments"] = normalize_native_tool(entry["name"], entry["arguments"])
+
+        entry = self._tools.get(tool_id)
+        if entry is not None and state not in _DONE_STATES and not entry.get("seeded"):
+            entry["seeded"] = seed_before_edit(entry["name"], entry["arguments"])
 
         if state in _DONE_STATES:
             self._closed.add(tool_id)

@@ -42,6 +42,8 @@ try:
 except ImportError:  # app older than backend.plugin_api
     from backend.agent.coding_agents.settings_helpers import coding_agent_cfg
 
+from .native_tools import normalize_native_tool, seed_before_edit
+
 _GEMINI_INSTALL = "npm install -g @google/gemini-cli"
 
 
@@ -637,6 +639,8 @@ class _GeminiStream:
                     args = {"raw": args}
             elif not isinstance(args, dict):
                 args = {"raw": args}
+            name, args = normalize_native_tool(name, args)
+            seed_before_edit(name, args)  # tool_use arrives before Gemini CLI runs the tool
             self._open_tools[tid] = name
             self._tools[tid] = {
                 "name": name,
@@ -655,7 +659,7 @@ class _GeminiStream:
                 tid = self._shown_tool or (self._tool_queue[0] if self._tool_queue else "")
             if not tid or tid not in self._tools:
                 # Orphan tool_result without prior tool_use: open + close so pairing stays intact.
-                name = _normalize_tool_name(str(data.get("tool_name") or data.get("name") or "tool"))
+                name, _ = normalize_native_tool(_normalize_tool_name(str(data.get("tool_name") or data.get("name") or "tool")), {})
                 tid = tid or f"tool-{len(self.blocks)}"
                 self.flush_stream()
                 self._flush_segments()
