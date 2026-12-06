@@ -64,22 +64,43 @@ def recover_note(conv_id: str) -> str:
             "check what was already changed, then do the message below.)\n\n")
 
 
+HEARTBEAT_S = 45.0
+
+
 def watch_stall(state: "AgyStream", stop: threading.Event, user_cancel: threading.Event | None, *,
-                idle_s: float = IDLE_S, tool_idle_s: float = TOOL_IDLE_S, poll: float = 2.0) -> threading.Event:
+                idle_s: float = IDLE_S, tool_idle_s: float = TOOL_IDLE_S, poll: float = 2.0,
+                heartbeat_s: float = HEARTBEAT_S) -> threading.Event:
     """Sets ``stop`` (which kills agy) on the person's Stop, or when agy prints nothing for
-    too long; the returned event says it was a stall."""
+    too long; emits a periodic wait heartbeat so long silent steps never look frozen."""
     stalled = threading.Event()
 
     def loop() -> None:
+        next_beat = heartbeat_s if heartbeat_s > 0 else float("inf")
+        last_seen_ref = state.last_seen
         while not stop.wait(poll):
             if user_cancel is not None and user_cancel.is_set():
                 stop.set()
                 return
+            if state.last_seen != last_seen_ref:
+                last_seen_ref = state.last_seen
+                next_beat = heartbeat_s if heartbeat_s > 0 else float("inf")
+            elapsed = time.monotonic() - state.last_seen
             limit = tool_idle_s if state._open else idle_s
-            if time.monotonic() - state.last_seen > limit:
+            if elapsed > limit:
                 stalled.set()
                 stop.set()
                 return
+            if elapsed >= next_beat and limit >= heartbeat_s:
+                active_tool = next(iter(state._open.values()), "")
+                if active_tool:
+                    msg = f"Waiting on {active_tool} ({int(elapsed)}s)…"
+                else:
+                    msg = f"Waiting on Antigravity ({int(elapsed)}s)…"
+                try:
+                    state._emit({"type": "status", "text": msg})
+                except Exception:
+                    pass
+                next_beat = elapsed + heartbeat_s
 
     threading.Thread(target=loop, daemon=True, name=f"agy-watch-{state.conv_id[:8]}").start()
     return stalled
@@ -218,8 +239,40 @@ def build_prompt(folder: Path, system_prompt: str, prompt: str, *, resumed: bool
     return "\n\n".join(lines)
 
 
+def _image_prompt_suffix(image_paths: list[str] | None, conv_id: str) -> tuple[str, list[str]]:
+    """Build Ducky ``view_image`` prompt suffix + extra readable dirs for attached images/captures."""
+    extra_dirs: list[str] = []
+    parts: list[str] = []
+    images = [str(p) for p in (image_paths or []) if str(p).strip()]
+    if images:
+        for p in images:
+            parent = str(Path(p).resolve().parent)
+            if parent not in extra_dirs:
+                extra_dirs.append(parent)
+        listed = "\n".join(f"- {p}" for p in images)
+        parts.append(
+            "The user attached image file(s) with this message. Look at each with Ducky's "
+            f"`view_image` tool (pass the absolute path):\n{listed}"
+        )
+    try:
+        try:
+            from backend.plugin_api import chat_attachments_dir
+        except ImportError:
+            from frontend.ui_web.conversation_attachments import chat_attachments_dir
+
+        captures = chat_attachments_dir(conv_id, create=True)
+        if captures is not None:
+            cap_str = str(captures)
+            if cap_str not in extra_dirs:
+                extra_dirs.append(cap_str)
+    except Exception:
+        pass
+    suffix = ("\n\n" + "\n\n".join(parts)) if parts else ""
+    return suffix, extra_dirs
+
+
 def build_argv(*, binary: str, prompt: str, model: str, extra_args: str, auto_approve: bool,
-               add_dir: str = "", session_id: str = "") -> list[str]:
+               add_dir: str = "", extra_dirs: list[str] | None = None, session_id: str = "") -> list[str]:
     argv = [binary, "-p", prompt, "--output-format", "stream-json"]
     mid = (model or "").strip()
     if mid and mid.lower() not in ("auto", "default"):
@@ -228,11 +281,29 @@ def build_argv(*, binary: str, prompt: str, model: str, extra_args: str, auto_ap
         argv += ["--conversation", session_id.strip()]
     if auto_approve:
         argv.append("--dangerously-skip-permissions")
-    if add_dir:
-        argv += ["--add-dir", add_dir]
+    seen_dirs: set[str] = set()
+    for d in ([add_dir] if add_dir else []) + list(extra_dirs or []):
+        ds = str(d or "").strip()
+        if ds and ds not in seen_dirs:
+            seen_dirs.add(ds)
+            argv += ["--add-dir", ds]
     if (extra_args or "").strip():
         argv += shlex.split(extra_args, posix=False)
     return argv
+
+
+def _inferred_context_limit(model: str) -> int:
+    """Fallback context window when agy's usage payload omits ``context_window``."""
+    mid = (model or "").strip().lower()
+    if not mid or mid in ("auto", "default"):
+        return 0
+    if mid.startswith("gemini-"):
+        return 1_000_000
+    if mid.startswith("claude-"):
+        return 200_000
+    if mid.startswith(("gpt-5", "gpt-6")):
+        return 272_000
+    return 0
 
 
 def _num(d: dict[str, Any], *keys: str) -> int:
@@ -461,8 +532,8 @@ class AgyStream:
       and ``file_edit``), while ``trailing_text()`` holds the final reply after the last tool.
     """
 
-    _FLUSH_CHARS = 400
-    _FLUSH_SECS = 0.12
+    _FLUSH_CHARS = 800
+    _FLUSH_SECS = 0.16
 
     def __init__(self, conv_id: str, run_id: str, push: Any, *, model: str = "") -> None:
         self.conv_id, self.run_id, self.push = conv_id, run_id, push
@@ -790,7 +861,11 @@ class AgyStream:
             "num_turns": num_turns,
             "model": self.model,
         }
-        limit = _num(usage, "context_window", "context_limit") or _num(body, "context_window", "context_limit")
+        limit = (
+            _num(usage, "context_window", "context_limit")
+            or _num(body, "context_window", "context_limit")
+            or _inferred_context_limit(self.model)
+        )
         if limit:
             payload["context_limit"] = limit
         self.usage = payload
@@ -952,7 +1027,6 @@ class AntigravityAdapter:
                mcp_config_path: str, extra_args: str, cli_path: str, env: dict[str, str], push: Any,
                session_id: str = "", run_id: str = "", cancel: threading.Event | None = None,
                timeout_s: float = 0.0, image_paths: list[str] | None = None, **_kw: Any) -> CodingAgentLaunchResult:
-        del image_paths  # ponytail: -p takes no pictures; add when agy grows a flag for them
         binary = agy_cli.resolve_bin(cli_path)
         if not binary:
             push({"type": "status", "text": "Downloading the Antigravity CLI from Google…", "conv_id": conv_id, "run_id": run_id})
@@ -963,14 +1037,16 @@ class AntigravityAdapter:
                                                error=agy_cli.install_status() or "Antigravity could not be installed.")
         run_env = {**env, **(merge_mcp(mcp_config_path) if mcp_config_path else {})}
         folder = prompt_dir(conv_id)
+        img_suffix, img_dirs = _image_prompt_suffix(image_paths, conv_id)
+        full_prompt = prompt + img_suffix
         auto = bool(_cfg().get("auto_approve", True))
         tails: list[str] = []
 
         def run(sid: str, note: str = "") -> CodingAgentLaunchResult:
-            argv = build_argv(binary=binary, prompt=build_prompt(folder, system_prompt, note + prompt,
+            argv = build_argv(binary=binary, prompt=build_prompt(folder, system_prompt, note + full_prompt,
                                                                   resumed=bool(sid)),
                               model=model, extra_args=extra_args, auto_approve=auto, add_dir=str(folder),
-                              session_id=sid)
+                              extra_dirs=img_dirs, session_id=sid)
             state = AgyStream(conv_id, run_id, push, model=model)
             stop = threading.Event()
             stalled = watch_stall(state, stop, cancel)

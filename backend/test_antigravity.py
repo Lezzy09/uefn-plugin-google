@@ -80,6 +80,7 @@ def test_stream_as_agy_prints_it() -> None:
     assert "".join(s.text_parts) == "Found it.\n" and s.session_id == "conv-9"
     assert s.usage["input_tokens"] == 120 and s.usage["output_tokens"] == 8 and s.usage["cache_read_tokens"] == 40
     assert s.usage["context_tokens"] == 120 and s.usage["model"] == "gemini-4-neon-low"
+    assert s.usage["context_limit"] == 1_000_000
     assert s.error_text == ""
 
 

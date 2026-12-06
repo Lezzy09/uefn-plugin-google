@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -344,19 +345,255 @@ def usage_from_stats(stats: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _normalize_tool_name(raw: str) -> str:
+    name = (raw or "").strip()
+    for prefix in ("mcp__uefn__", "default_api:", "uefn:"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name or "tool"
+
+
+def _flatten_tool_result(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return truncate_tool_result(value)
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            elif isinstance(item, str):
+                parts.append(item)
+        if parts:
+            return truncate_tool_result("\n".join(parts))
+        try:
+            return truncate_tool_result(json.dumps(value, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return truncate_tool_result(str(value))
+    if isinstance(value, dict):
+        content = value.get("content")
+        if isinstance(content, (list, str)):
+            flat = _flatten_tool_result(content)
+            if flat:
+                return flat
+        for key in ("text", "output", "result", "message", "error"):
+            v = value.get(key)
+            if isinstance(v, str) and v.strip():
+                return truncate_tool_result(v)
+        try:
+            return truncate_tool_result(json.dumps(value, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return truncate_tool_result(str(value))
+    return truncate_tool_result(str(value))
+
+
+def _image_prompt_suffix(image_paths: list[str] | None) -> str:
+    if not image_paths:
+        return ""
+    listed = "\n".join(f"- {p}" for p in image_paths)
+    return (
+        "\n\nThe user attached image file(s) with this message. Look at each with Ducky's "
+        f"`view_image` tool (pass the absolute path):\n{listed}"
+    )
+
+
 class _GeminiStream:
+    """Parses ``gemini -p --output-format stream-json`` into Ducky's live panel events and
+    persisted block contract (1:1 with Claude Code / Codex / Antigravity)."""
+
+    _FLUSH_CHARS = 800
+    _FLUSH_SECS = 0.16
+
     def __init__(self, conv_id: str, run_id: str, push: Any) -> None:
         self.conv_id = conv_id
         self.run_id = run_id
         self.push = push
         self.text_parts: list[str] = []
+        self.final_text = ""
         self.blocks: list[dict[str, Any]] = []
+        self._seg_text: list[str] = []
+        self._seg_thinking: list[str] = []
         self.session_id = ""
         self.error_text = ""
         self.usage: dict[str, Any] = {}
+        self._tools: dict[str, dict[str, Any]] = {}
         self._open_tools: dict[str, str] = {}
+        self._shown_tool: str | None = None
+        self._tool_queue: list[str] = []
+        self._delta_buf: list[str] = []
+        self._delta_kind = "text_delta"
+        self._delta_last_flush = 0.0
+        self.last_seen = time.monotonic()
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        payload = {**event, "conv_id": self.conv_id}
+        if self.run_id:
+            payload["run_id"] = self.run_id
+        self.push(payload)
+
+    def _queue_delta(self, kind: str, text: str) -> None:
+        if not text:
+            return
+        if kind != self._delta_kind:
+            self.flush_stream()
+            self._delta_kind = kind
+        self._delta_buf.append(text)
+        now = time.monotonic()
+        if (
+            sum(len(t) for t in self._delta_buf) >= self._FLUSH_CHARS
+            or now - self._delta_last_flush >= self._FLUSH_SECS
+        ):
+            self.flush_stream()
+
+    def flush_stream(self) -> None:
+        if not self._delta_buf:
+            self._delta_last_flush = time.monotonic()
+            return
+        text = "".join(self._delta_buf)
+        self._delta_buf = []
+        self._delta_last_flush = time.monotonic()
+        self._emit({"type": self._delta_kind, "text": text})
+
+    def _emit_text(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self.text_parts.append(chunk)
+        self._seg_text.append(chunk)
+        self._queue_delta("text_delta", chunk)
+
+    def _emit_thinking(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._seg_thinking.append(chunk)
+        self._queue_delta("thinking", chunk)
+
+    def _flush_segments(self) -> None:
+        thinking = "".join(self._seg_thinking).strip()
+        if thinking:
+            self.blocks.append({"type": "thinking", "text": thinking})
+        self._seg_thinking = []
+        text = "".join(self._seg_text).strip()
+        if text:
+            self.blocks.append({"type": "text", "text": text})
+        self._seg_text = []
+
+    def trailing_text(self) -> str:
+        return "".join(self._seg_text).strip()
+
+    def finalize_blocks(self) -> list[dict[str, Any]]:
+        self.flush_stream()
+        thinking = "".join(self._seg_thinking).strip()
+        if thinking:
+            self.blocks.append({"type": "thinking", "text": thinking})
+            self._seg_thinking = []
+        return self.blocks
+
+    def _push_tool_start(self, tool_id: str) -> None:
+        self.flush_stream()
+        info = self._tools.get(tool_id) or {}
+        name = str(info.get("name") or "tool")
+        args = info.get("arguments") if isinstance(info.get("arguments"), dict) else {}
+        self._emit(
+            {
+                "type": "tool",
+                "text": f"⚙ {name}",
+                "tool": {"name": name, "arguments": args, "status": "pending"},
+            }
+        )
+        self._shown_tool = tool_id
+
+    def _push_tool_done(self, tool_id: str, *, failed: bool, result_text: str) -> None:
+        self.flush_stream()
+        info = self._tools.pop(tool_id, None) or {}
+        self._open_tools.pop(tool_id, None)
+        name = str(info.get("name") or "tool")
+        args = info.get("arguments") if isinstance(info.get("arguments"), dict) else {}
+        started = float(info.get("started_at") or 0.0)
+        ended = float(info.get("ended_at") or 0.0) or time.monotonic()
+        ms = max(1, int(round((ended - started) * 1000))) if started > 0 else 0
+        status = "error" if failed else "success"
+        tool_payload: dict[str, Any] = {
+            "name": name,
+            "arguments": args,
+            "status": status,
+            "durationMs": ms,
+            "result": result_text,
+            "hint": "",
+        }
+        if not failed:
+            try:
+                try:
+                    from backend.plugin_api import file_edit_meta_for_stream
+                except ImportError:  # app older than backend.plugin_api
+                    from frontend.ui_web.verse_editor.agent_sync import file_edit_meta_for_stream
+
+                file_edit = file_edit_meta_for_stream(name, args, result_text)
+                if file_edit:
+                    tool_payload["fileEdit"] = file_edit
+            except Exception:
+                pass
+        block: dict[str, Any] = {
+            "type": "tool_call",
+            "id": tool_id,
+            "name": name,
+            "arguments": args,
+            "started": float(info.get("started_wall") or 0.0),
+            "duration_ms": ms,
+            "result": {"ok": not failed, "data": result_text, "hint": ""},
+            "status": status,
+        }
+        if "fileEdit" in tool_payload:
+            block["file_edit"] = tool_payload["fileEdit"]
+        self.blocks.append(block)
+        self._emit(
+            {
+                "type": "tool_done",
+                "text": f"⚙ {name} · {status}" + (f" · {ms}ms" if ms else ""),
+                "success": not failed,
+                "tool": tool_payload,
+            }
+        )
+
+    def _resolve_tool(self, tool_id: str, *, failed: bool, result_text: str) -> None:
+        if tool_id == self._shown_tool:
+            self._push_tool_done(tool_id, failed=failed, result_text=result_text)
+            self._shown_tool = None
+            self._show_next_queued()
+        elif tool_id in self._tool_queue and tool_id in self._tools:
+            self._tools[tool_id]["held"] = (failed, result_text)
+            self._tools[tool_id]["ended_at"] = time.monotonic()
+            self._open_tools.pop(tool_id, None)
+
+    def _show_next_queued(self) -> None:
+        while self._shown_tool is None and self._tool_queue:
+            tool_id = self._tool_queue.pop(0)
+            if tool_id not in self._tools:
+                continue
+            self._push_tool_start(tool_id)
+            held = self._tools.get(tool_id, {}).get("held")
+            if held:
+                self._push_tool_done(tool_id, failed=held[0], result_text=held[1])
+                self._shown_tool = None
+
+    def finish_unresolved_tools(self, *, cancelled: bool) -> None:
+        self.flush_stream()
+        note = "Cancelled before the tool finished." if cancelled else "Turn ended before the tool reported a result."
+        leftovers = ([self._shown_tool] if self._shown_tool else []) + list(self._tool_queue)
+        self._tool_queue = []
+        for tool_id in leftovers:
+            if tool_id is None or tool_id not in self._tools:
+                continue
+            if tool_id != self._shown_tool:
+                self._push_tool_start(tool_id)
+            held = self._tools[tool_id].get("held")
+            failed, text = held if held else (True, note)
+            self._push_tool_done(tool_id, failed=failed, result_text=text)
+            self._shown_tool = None
+        self._open_tools.clear()
 
     def on_line(self, line: str) -> None:
+        self.last_seen = time.monotonic()
         text = (line or "").strip()
         if not text:
             return
@@ -372,77 +609,89 @@ class _GeminiStream:
             if sid:
                 self.session_id = sid
             return
+        if et in ("thought", "thinking", "reasoning"):
+            chunk = str(data.get("content") or data.get("text") or data.get("thinking") or "")
+            self._emit_thinking(chunk)
+            return
         if et == "message":
             role = str(data.get("role") or "assistant").lower()
             if role != "assistant":
                 return
+            thought = str(data.get("thought") or data.get("thinking") or "")
+            if thought:
+                self._emit_thinking(thought)
             chunk = str(data.get("content") or data.get("text") or "")
-            if not chunk:
-                return
-            self.text_parts.append(chunk)
-            self.push(
-                {
-                    "type": "assistant_delta",
-                    "text": chunk,
-                    "conv_id": self.conv_id,
-                    "run_id": self.run_id,
-                }
-            )
+            self._emit_text(chunk)
             return
         if et == "tool_use":
-            tid = str(data.get("tool_id") or data.get("id") or data.get("call_id") or "")
-            name = str(data.get("tool_name") or data.get("name") or "tool")
-            args = data.get("parameters") or data.get("args") or {}
-            if not isinstance(args, dict):
+            self.flush_stream()
+            self._flush_segments()
+            tid = str(data.get("tool_id") or data.get("id") or data.get("call_id") or "") or f"tool-{len(self._tools) + len(self.blocks)}"
+            name = _normalize_tool_name(str(data.get("tool_name") or data.get("name") or "tool"))
+            args = data.get("parameters") or data.get("arguments") or data.get("args") or {}
+            if isinstance(args, str):
+                try:
+                    parsed = json.loads(args)
+                    args = parsed if isinstance(parsed, dict) else {"raw": args}
+                except ValueError:
+                    args = {"raw": args}
+            elif not isinstance(args, dict):
                 args = {"raw": args}
-            if tid:
-                self._open_tools[tid] = name
-            self.push(
-                {
-                    "type": "tool_start",
-                    "conv_id": self.conv_id,
-                    "run_id": self.run_id,
-                    "tool": {"id": tid or name, "name": name, "args": args},
-                }
-            )
+            self._open_tools[tid] = name
+            self._tools[tid] = {
+                "name": name,
+                "arguments": args,
+                "started_at": time.monotonic(),
+                "started_wall": time.time(),
+            }
+            if self._shown_tool is None:
+                self._push_tool_start(tid)
+            else:
+                self._tool_queue.append(tid)
             return
         if et == "tool_result":
             tid = str(data.get("tool_id") or data.get("id") or data.get("call_id") or "")
-            name = self._open_tools.pop(tid, str(data.get("tool_name") or "tool"))
-            result = truncate_tool_result(str(data.get("content") or data.get("result") or ""))
-            self.blocks.append(
-                {"type": "tool", "name": name, "id": tid, "result": result, "ok": True}
+            if not tid:
+                tid = self._shown_tool or (self._tool_queue[0] if self._tool_queue else "")
+            if not tid or tid not in self._tools:
+                # Orphan tool_result without prior tool_use: open + close so pairing stays intact.
+                name = _normalize_tool_name(str(data.get("tool_name") or data.get("name") or "tool"))
+                tid = tid or f"tool-{len(self.blocks)}"
+                self.flush_stream()
+                self._flush_segments()
+                self._tools[tid] = {"name": name, "arguments": {}, "started_at": 0.0, "started_wall": time.time()}
+                if self._shown_tool is None:
+                    self._push_tool_start(tid)
+                else:
+                    self._tool_queue.append(tid)
+            status_val = str(data.get("status") or "").strip().lower()
+            failed = bool(data.get("is_error") or data.get("error") or status_val in ("error", "failed", "failure"))
+            raw_res = data.get("output") if data.get("output") not in (None, "") else (
+                data.get("content") if data.get("content") not in (None, "") else (
+                    data.get("result") if data.get("result") not in (None, "") else data.get("error")
+                )
             )
-            self.push(
-                {
-                    "type": "tool_done",
-                    "conv_id": self.conv_id,
-                    "run_id": self.run_id,
-                    "success": True,
-                    "tool": {"id": tid or name, "name": name, "result": result},
-                }
-            )
+            result_text = _flatten_tool_result(raw_res)
+            self._resolve_tool(tid, failed=failed, result_text=result_text)
             return
         if et == "error":
-            msg = str(data.get("message") or data.get("error") or "").strip()
-            if msg:
-                self.error_text = msg
+            err = data.get("error")
+            msg = err.get("message") if isinstance(err, dict) else (err or data.get("message"))
+            msg_str = str(msg or "").strip()
+            if msg_str:
+                self.error_text = msg_str
             return
         if et == "result":
+            self.flush_stream()
             stats = data.get("stats") if isinstance(data.get("stats"), dict) else {}
             if stats:
                 self.usage = usage_from_stats(stats)
             resp = str(data.get("response") or "").strip()
-            if resp and not self.text_parts:
-                self.text_parts.append(resp)
-                self.push(
-                    {
-                        "type": "assistant_delta",
-                        "text": resp,
-                        "conv_id": self.conv_id,
-                        "run_id": self.run_id,
-                    }
-                )
+            if resp:
+                self.final_text = resp
+                if not self.text_parts:
+                    self._emit_text(resp)
+                    self.flush_stream()
 
 
 class GeminiCliAdapter:
@@ -535,7 +784,7 @@ class GeminiCliAdapter:
         timeout_s: float = 0.0,
         image_paths: list[str] | None = None,
     ) -> CodingAgentLaunchResult:
-        del image_paths  # ponytail: headless -p takes no picture paths yet
+        full_prompt = prompt + _image_prompt_suffix(image_paths)
         model_id = (model or "").strip()
         if not model_id or model_id.lower() == "default":
             return CodingAgentLaunchResult(
@@ -581,7 +830,7 @@ class GeminiCliAdapter:
             # Windows caps a command line at ~32K characters ([Errno 206]): the system prompt
             # (and a long message) go in on stdin, which the CLI puts ahead of the -p text.
             # A resumed session already holds the system prompt: it is not sent again.
-            arg_prompt, stdin_prompt = split_gemini_prompt("" if sid else system_prompt, prompt)
+            arg_prompt, stdin_prompt = split_gemini_prompt("" if sid else system_prompt, full_prompt)
             argv = build_gemini_argv(
                 binary=exe,
                 prompt=arg_prompt,
@@ -605,13 +854,16 @@ class GeminiCliAdapter:
                 cancel=cancel,
                 stdin_data=stdin_prompt,
             )
+            state.finish_unresolved_tools(cancelled=bool(getattr(proc, "cancelled", False)))
+            blocks = state.finalize_blocks()
             streamed_all = "".join(state.text_parts).strip()
+            reply = state.trailing_text() or ("" if blocks else (streamed_all or state.final_text))
             tails[:] = [proc.stderr_tail or "", proc.raw_tail or "", state.error_text or ""]
-            return finalize_cli_turn(
+            out = finalize_cli_turn(
                 proc=proc,
-                reply=streamed_all,
-                streamed=bool(streamed_all) or bool(state.blocks),
-                blocks=state.blocks,
+                reply=reply,
+                streamed=bool(streamed_all) or bool(blocks),
+                blocks=blocks,
                 session_id=sid,
                 new_session=state.session_id or sid,
                 usage=state.usage,
@@ -620,6 +872,10 @@ class GeminiCliAdapter:
                 error_text=state.error_text,
                 stale_session_markers=STALE_SESSION_MARKERS,
             )
+            if state.usage and not getattr(out, "usage", None):
+                out.usage = state.usage
+            out.output_tail = ""
+            return out
 
         def limited(res: Any) -> bool:
             return any(is_limit_error(t) for t in (res.error or "", *tails) if t)

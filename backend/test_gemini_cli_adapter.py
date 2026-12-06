@@ -339,3 +339,40 @@ def test_installed_cli_without_a_login_or_key_is_not_connected(tmp_path, monkeyp
     (tmp_path / ".gemini").mkdir()
     (tmp_path / ".gemini" / "oauth_creds.json").write_text("{}", encoding="utf-8")
     assert gca.GeminiCliAdapter().detect(settings=None).logged_in is True
+
+
+def test_gemini_stream_matches_opus_blocks_pairing_and_errors() -> None:
+    import json
+    from backend.gemini_cli_adapter import _GeminiStream
+
+    events: list[dict] = []
+    s = _GeminiStream("c1", "r1", events.append)
+    for ev in [
+        {"type": "init", "session_id": "s-42"},
+        {"type": "thought", "text": "Checking workspace first."},
+        {"type": "message", "role": "assistant", "content": "Inspecting Verse files."},
+        {"type": "tool_use", "tool_id": "t1", "tool_name": "mcp__uefn__workspace_list_dir", "parameters": {"path": "Content"}},
+        {"type": "tool_use", "tool_id": "t2", "tool_name": "mcp__uefn__workspace_read_file", "parameters": {"path": "missing.verse"}},
+        # Second tool finishes first: must wait for t1 so positional UI pairing never desyncs.
+        {"type": "tool_result", "tool_id": "t2", "is_error": True, "error": "Not found"},
+        {"type": "tool_result", "tool_id": "t1", "content": "Verse/"},
+        {"type": "message", "role": "assistant", "content": "Done checking!"},
+        {"type": "result", "stats": {"input_tokens": 500, "output_tokens": 25, "cached": 300}},
+    ]:
+        s.on_line(json.dumps(ev))
+    blocks = s.finalize_blocks()
+    assert s.session_id == "s-42"
+    assert [b["type"] for b in blocks] == ["thinking", "text", "tool_call", "tool_call"]
+    assert blocks[2]["name"] == "workspace_list_dir" and blocks[2]["arguments"] == {"path": "Content"}
+    assert blocks[2]["result"] == {"ok": True, "data": "Verse/", "hint": ""} and blocks[2]["duration_ms"] >= 1
+    assert blocks[3]["name"] == "workspace_read_file" and blocks[3]["status"] == "error"
+    assert blocks[3]["result"] == {"ok": False, "data": "Not found", "hint": ""}
+    assert s.trailing_text() == "Done checking!"
+    tool_seq = [(e["type"], e["tool"]["name"]) for e in events if e["type"] in ("tool", "tool_done")]
+    assert tool_seq == [
+        ("tool", "workspace_list_dir"),
+        ("tool_done", "workspace_list_dir"),
+        ("tool", "workspace_read_file"),
+        ("tool_done", "workspace_read_file"),
+    ]
+    assert all(e["type"] != "tool_start" and e["type"] != "assistant_delta" for e in events)
