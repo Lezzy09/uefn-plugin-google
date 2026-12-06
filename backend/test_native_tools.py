@@ -63,6 +63,13 @@ def host(monkeypatch):
      {"pattern": "*.py", "query": "*.py", "path": "src"}),
     ("list_dir", {"DirectoryPath": "src"}, "ls", {"path": "src"}),
     ("list_directory", {"dir_path": "src"}, "ls", {"path": "src"}),
+    ("view_file", {"AbsolutePath": "h.tsx", "StartLine": 1, "EndLine": 450}, "Read",
+     {"file_path": "h.tsx", "start_line": 1, "end_line": 450}),
+    ("read_file", {"file_path": "h.tsx", "offset": 10, "limit": 5}, "Read",
+     {"start_line": 10, "offset": 10, "limit": 5}),
+    ("grep_search", {"Query": "foo", "SearchPath": "src"}, "Grep", {"query": "foo", "pattern": "foo"}),
+    ("search_file_content", {"pattern": "foo", "dir_path": "src"}, "Grep", {"pattern": "foo", "path": "src"}),
+    ("glob", {"pattern": "*.ts", "dir_path": "src"}, "Glob", {"pattern": "*.ts", "query": "*.ts", "path": "src"}),
 ])
 def test_native_tools_get_canonical_names_and_keys(raw, args, name, want) -> None:
     got_name, got = normalize_native_tool(raw, args)
@@ -172,6 +179,18 @@ def test_done_response_thinking_fallback_without_duplicates() -> None:
         s.on_line(json.dumps(line))
     s.flush_stream()
     assert "".join(e["text"] for e in events if e["type"] == "thinking") == "Plan it.Streamed."
+
+
+def test_gemini_cli_thoughts_get_a_duration_and_summary_shape() -> None:
+    s = gca._GeminiStream("c", "r", lambda e: None)
+    s.on_line(json.dumps({"type": "thought", "value": {"subject": "Plan", "description": "read it"}}))
+    s.on_line(json.dumps({"type": "message", "role": "assistant", "thought": True, "content": " more"}))
+    s.on_line(json.dumps({"type": "message", "role": "assistant", "content": "Done."}))
+    s.on_line(json.dumps({"type": "tool_use", "tool_id": "1", "tool_name": "read_file",
+                          "parameters": {"file_path": "a"}}))
+    thinking = s.finalize_blocks()[0]
+    assert thinking["text"] == "**Plan** read it more" and thinking["duration_ms"] >= 1
+    assert "".join(s.text_parts) == "Done."
 
 
 def _beat(state: aga.AgyStream) -> list[str]:

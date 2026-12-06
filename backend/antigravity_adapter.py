@@ -1,5 +1,10 @@
-"""Antigravity coding agent: headless ``agy -p --output-format stream-json`` on the person's
-Google sign-in (their Google AI plan), with Ducky's ``uefn`` tools in agy's MCP config.
+"""Antigravity coding agent: Google's signed ``agy acp`` (official Agent Client Protocol
+JSON-RPC over stdio) on the person's Google sign-in (their Google AI plan), with Ducky's
+``uefn`` tools in agy's MCP config.
+
+Using ``agy acp`` instead of ``agy -p --output-format stream-json`` streams real
+``agent_thought_chunk`` summaries, full tool arguments/outputs, live context usage, model
+and thinking-level selection, and clean ``session/resume`` without history replay.
 
 agy reads one MCP config for the whole PC (``~/.gemini/config/mcp_config.json``), so the
 ``uefn`` server written there carries no chat identity: each chat's ``DUCKY_*`` identity
@@ -24,29 +29,41 @@ try:
 except ImportError:  # app older than backend.plugin_api
     from backend.agent.coding_agents.base import CodingAgentCapabilities, CodingAgentInfo, CodingAgentLaunchResult
 try:
-    from backend.plugin_api import finalize_cli_turn, truncate_tool_result
+    from backend.plugin_api import truncate_tool_result
 except ImportError:  # app older than backend.plugin_api
-    from backend.agent.coding_agents.cli_shared import finalize_cli_turn, truncate_tool_result
-try:
-    from backend.plugin_api import run_streaming_process
-except ImportError:  # app older than backend.plugin_api
-    from backend.agent.coding_agents.proc_exec import run_streaming_process
+    from backend.agent.coding_agents.cli_shared import truncate_tool_result
 try:
     from backend.plugin_api import coding_agent_cfg
 except ImportError:  # app older than backend.plugin_api
     from backend.agent.coding_agents.settings_helpers import coding_agent_cfg
 
 from . import agy_cli
+from .agy_acp import (
+    ACP_PROTOCOL_VERSION,
+    AcpCancelled,
+    AcpError,
+    AcpMethodNotFound,
+    AcpProtocolError,
+    AcpRemoteError,
+    AcpTimeout,
+    JsonRpcStdioClient,
+    build_acp_argv,
+)
 from .native_tools import normalize_native_tool, seed_before_edit
 
 AGENT_ID = "antigravity"
 LABEL = "Antigravity"
+_EFFORT_ENV = "DUCKY_AGY_EFFORT"
+_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+_HANDSHAKE_TIMEOUT_S = 60.0
 AUTO_ROW = {"id": "auto", "name": "Auto (Antigravity picks)", "provider": LABEL}
 NEEDS_LOGIN = "Sign in to Antigravity with Google: Settings → LLMs → Google → Antigravity → Log in."
 LIMITED = ("Your Google AI plan hit its Antigravity limit (429 / quota). Wait and send again, or pick "
            "another model.")
 STALE_SESSION_MARKERS = ("conversation not found", "unknown conversation", "invalid conversation",
-                         "no conversation", "could not find conversation")
+                         "no conversation", "could not find conversation",
+                         "session not found", "unknown session", "no such session")
 _LIMIT_RE = re.compile(r"quota exceeded|resource[_ ]exhausted|\b429\b|too many requests|rate limit"
                        r"|exhausted your (?:daily |weekly )?(?:quota|capacity|limit)", re.I)
 ARG_PROMPT_MAX = 6000  # the rest of a message goes in a file: Windows caps a command line at ~32K
@@ -274,6 +291,16 @@ def _image_prompt_suffix(image_paths: list[str] | None, conv_id: str) -> tuple[s
     return suffix, extra_dirs
 
 
+def _model_has_effort_suffix(model: str) -> bool:
+    mid = (model or "").strip().lower()
+    return any(mid.endswith(s) for s in _EFFORT_SUFFIXES)
+
+
+def _normalize_effort(effort: str) -> str:
+    val = (effort or "").strip().lower()
+    return val if val in _VALID_EFFORTS else ""
+
+
 def build_argv(*, binary: str, prompt: str, model: str, extra_args: str, auto_approve: bool,
                add_dir: str = "", extra_dirs: list[str] | None = None, session_id: str = "") -> list[str]:
     argv = [binary, "-p", prompt, "--output-format", "stream-json"]
@@ -455,7 +482,118 @@ def _duration_ms_from_step(step: dict[str, Any], info: dict[str, Any]) -> int:
                 continue
             if ms > 0:
                 return ms
+        for key in ("duration_seconds", "durationSeconds", "elapsed_seconds"):
+            val = container.get(key)
+            try:
+                ms = int(round(float(val) * 1000.0))
+            except (TypeError, ValueError):
+                continue
+            if ms > 0:
+                return ms
     return 0
+
+
+def _acp_text_content(block: Any) -> str:
+    if isinstance(block, str):
+        return block
+    if not isinstance(block, dict):
+        return ""
+    if block.get("type") == "text":
+        return str(block.get("text") or "")
+    inner = block.get("content")
+    if isinstance(inner, dict):
+        return _acp_text_content(inner)
+    return str(block.get("text") or "")
+
+
+def _acp_tool_args(update: dict[str, Any]) -> dict[str, Any]:
+    """Extract tool arguments from an ACP ``tool_call`` / ``tool_call_update`` payload."""
+    out: dict[str, Any] = {}
+    for key in ("rawInput", "args", "parameters", "arguments", "input"):
+        val = update.get(key)
+        if isinstance(val, dict) and val:
+            out = dict(val)
+            break
+        if isinstance(val, str) and val.strip():
+            text = val.strip()
+            if text.startswith("{"):
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        out = parsed
+                        break
+                except ValueError:
+                    pass
+            out = {"raw": text}
+            break
+    # Fallback to ACP locations when rawInput/args omits a file path.
+    locations = update.get("locations")
+    if isinstance(locations, list) and not any(
+        out.get(k) not in (None, "") for k in ("Path", "AbsolutePath", "TargetFile", "file_path", "path", "SearchPath", "SearchDirectory", "DirectoryPath")
+    ):
+        for item in locations:
+            if isinstance(item, dict):
+                p = str(item.get("path") or "").strip()
+                if p:
+                    # agy sometimes prefixes Windows paths in locations with a leading '/' (e.g. '/C:/Users/...')
+                    if len(p) >= 3 and p[0] == "/" and p[2] == ":":
+                        p = p[1:]
+                    out["path"] = p
+                    break
+    return out
+
+
+def _acp_tool_result(update: dict[str, Any]) -> str:
+    """Extract truncated result text from an ACP ``tool_call_update``."""
+    parts: list[str] = []
+    content = update.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("type") or "")
+            if kind == "content":
+                text = _acp_text_content(item.get("content"))
+                if text:
+                    parts.append(text)
+            elif kind == "text":
+                text = str(item.get("text") or "")
+                if text:
+                    parts.append(text)
+            elif kind == "diff":
+                path = str(item.get("path") or "").strip()
+                if path:
+                    parts.append(f"Updated {path}")
+    if parts:
+        return truncate_tool_result("\n".join(parts))
+    raw = update.get("rawOutput")
+    if raw not in (None, ""):
+        text = _flatten_tool_output(raw)
+        if text:
+            return truncate_tool_result(text)
+    return ""
+
+
+def _acp_plan_status(entries: Any) -> str:
+    if not isinstance(entries, list) or not entries:
+        return ""
+    total = 0
+    done = 0
+    current = ""
+    for row in entries:
+        if not isinstance(row, dict):
+            continue
+        total += 1
+        st = str(row.get("status") or "").lower()
+        if st in ("done", "completed"):
+            done += 1
+        elif st == "in_progress" and not current:
+            current = str(row.get("content") or row.get("title") or "").strip()
+    if total == 0:
+        return ""
+    if done >= total:
+        return f"Plan complete ({done}/{total})"
+    return f"Plan {done}/{total} · {current}" if current else f"Plan {done}/{total}"
 
 
 def _unwrap_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -546,10 +684,14 @@ class AgyStream:
         self.blocks: list[dict[str, Any]] = []
         self._seg_text: list[str] = []
         self._seg_thinking: list[str] = []
+        self._thought_started_at = 0.0
+        self._thought_ended_at = 0.0
+        self._thought_window_start = 0.0
         self.session_id = ""
+        self.active = True
         self.error_text = ""
         self.usage: dict[str, Any] = {}
-        # Active tools keyed by step_index; kept in sync with _open for watch_stall.
+        # Active tools keyed by step_index / toolCallId; kept in sync with _open for watch_stall.
         self._open: dict[str, str] = {}
         self._tools: dict[str, dict[str, Any]] = {}
         self._closed: set[str] = set()
@@ -566,8 +708,13 @@ class AgyStream:
         self._delta_last_flush = 0.0
         self._tool_turn_count = 0
         self._last_step_context_tokens = 0
+        self._acp_context_limit = 0
         self._last_status = ""
         self.last_seen = time.monotonic()
+
+    def mark_turn_start(self) -> None:
+        """Mark the start of a model thinking window (prompt sent or tools finished)."""
+        self._thought_window_start = time.monotonic()
 
     def _emit(self, event: dict[str, Any]) -> None:
         payload = {**event, "conv_id": self.conv_id}
@@ -604,6 +751,9 @@ class AgyStream:
     def _text(self, chunk: str, *, step_id: str = "") -> None:
         if not chunk:
             return
+        if self._seg_thinking and self._thought_ended_at <= 0.0:
+            self._thought_ended_at = time.monotonic()
+        self._thought_window_start = 0.0
         if step_id and self._last_text_step and step_id != self._last_text_step:
             if self.text_parts and not self.text_parts[-1].endswith("\n"):
                 self.text_parts.append("\n\n")
@@ -619,17 +769,36 @@ class AgyStream:
     def _thinking(self, chunk: str) -> None:
         if not chunk:
             return
+        if not self._seg_thinking:
+            self._thought_started_at = (
+                self._thought_window_start if self._thought_window_start > 0.0 else time.monotonic()
+            )
+            self._thought_window_start = 0.0
+        self._thought_ended_at = 0.0
         self._seg_thinking.append(chunk)
         self._queue_delta("thinking", chunk)
+
+    def _pop_thinking_block(self) -> dict[str, Any] | None:
+        thinking = "".join(self._seg_thinking).strip()
+        started = self._thought_started_at
+        ended = self._thought_ended_at or time.monotonic()
+        self._seg_thinking = []
+        self._thought_started_at = 0.0
+        self._thought_ended_at = 0.0
+        if not thinking:
+            return None
+        block: dict[str, Any] = {"type": "thinking", "text": thinking}
+        if started > 0.0:
+            block["duration_ms"] = max(1, int(round((ended - started) * 1000)))
+        return block
 
     # ── persisted blocks (Claude Code / Codex 1:1 format) ───────────────
 
     def _flush_segments(self) -> None:
         """Move buffered reasoning/narration into blocks before a tool call."""
-        thinking = "".join(self._seg_thinking).strip()
-        if thinking:
-            self.blocks.append({"type": "thinking", "text": thinking})
-        self._seg_thinking = []
+        thinking_block = self._pop_thinking_block()
+        if thinking_block is not None:
+            self.blocks.append(thinking_block)
         text = "".join(self._seg_text).strip()
         if text:
             self.blocks.append({"type": "text", "text": text})
@@ -642,10 +811,9 @@ class AgyStream:
     def finalize_blocks(self) -> list[dict[str, Any]]:
         """Persist trailing thinking; trailing text stays out as message content."""
         self.flush_stream()
-        thinking = "".join(self._seg_thinking).strip()
-        if thinking:
-            self.blocks.append({"type": "thinking", "text": thinking})
-            self._seg_thinking = []
+        thinking_block = self._pop_thinking_block()
+        if thinking_block is not None:
+            self.blocks.append(thinking_block)
         return self.blocks
 
     # ── positional tool chip pairing ────────────────────────────────────
@@ -727,6 +895,8 @@ class AgyStream:
                 "tool": tool_payload,
             }
         )
+        if not self._open:
+            self._thought_window_start = time.monotonic()
 
     def _resolve_tool(
         self,
@@ -896,7 +1066,16 @@ class AgyStream:
                     self._delta_thought_steps.add(sid)
                 self._thinking(delta)
             elif state in _DONE_STATES and sid not in self._delta_thought_steps:
-                full = str(step.get("thinking") or step.get("thought") or step.get("text") or "").strip()
+                full = str(
+                    step.get("thinking")
+                    or step.get("thought")
+                    or step.get("thought_summary")
+                    or step.get("thinking_text")
+                    or step.get("summary")
+                    or step.get("content")
+                    or step.get("text")
+                    or ""
+                ).strip()
                 if full:
                     self._thinking(full)
             return
@@ -910,7 +1089,15 @@ class AgyStream:
                     self._delta_thought_steps.add(sid)
                 self._thinking(thought_delta)
             elif state in _DONE_STATES and sid not in self._delta_thought_steps:
-                self._thinking(str(step.get("thinking") or step.get("thought") or "").strip())
+                self._thinking(
+                    str(
+                        step.get("thinking")
+                        or step.get("thought")
+                        or step.get("thought_summary")
+                        or step.get("thinking_text")
+                        or ""
+                    ).strip()
+                )
             delta = str(step.get("text_delta") or "")
             if delta:
                 if sid:
@@ -994,6 +1181,133 @@ class AgyStream:
                 explicit_ms=explicit_ms,
             )
 
+    # ── ACP notification ingestion (``agy acp``) ────────────────────────
+
+    def _acp_tool_update(self, update: dict[str, Any]) -> None:
+        tool_id = str(update.get("toolCallId") or "").strip() or f"tool-{len(self._tools) + len(self._closed)}"
+        if tool_id in self._closed:
+            return
+        raw_name = str(update.get("name") or update.get("title") or update.get("kind") or "tool")
+        name = _normalize_tool_name(raw_name)
+        args = _acp_tool_args(update)
+        name, args = _unwrap_tool_call(name, args)
+        name, args = normalize_native_tool(name, args)
+
+        status = str(update.get("status") or "").strip().lower()
+        done = status in ("completed", "done", "failed", "error", "cancelled", "canceled")
+        failed = status in ("failed", "error", "cancelled", "canceled")
+
+        internal_status = _status_from_internal_tool(name, args)
+        if internal_status is not None:
+            if internal_status and internal_status != self._last_status:
+                self._last_status = internal_status
+                self._emit({"type": "status", "text": internal_status})
+            if done:
+                self._closed.add(tool_id)
+            return
+
+        if tool_id not in self._tools:
+            self.flush_stream()
+            self._flush_segments()
+            self._tool_turn_count += 1
+            self._open[tool_id] = name
+            self._tools[tool_id] = {
+                "name": name,
+                "arguments": args,
+                "started_at": time.monotonic(),
+                "started_wall": time.time(),
+            }
+            if self._shown_tool is None:
+                self._push_tool_start(tool_id)
+            else:
+                self._tool_queue.append(tool_id)
+        else:
+            entry = self._tools[tool_id]
+            upgraded_mcp = entry.get("name") == "call_mcp_tool" and name != "call_mcp_tool"
+            if name and (not entry.get("name") or entry.get("name") in ("tool", "call_mcp_tool")):
+                entry["name"] = name
+                self._open[tool_id] = name
+            if upgraded_mcp:
+                entry["arguments"] = args
+            elif args:
+                existing = entry.get("arguments")
+                if not isinstance(existing, dict) or not existing:
+                    entry["arguments"] = args
+                else:
+                    entry["arguments"] = {**existing, **args}
+            entry["name"], entry["arguments"] = normalize_native_tool(entry["name"], entry["arguments"])
+
+        entry = self._tools.get(tool_id)
+        if entry is not None and not done and not entry.get("seeded"):
+            entry["seeded"] = seed_before_edit(entry["name"], entry["arguments"])
+
+        if done:
+            self._closed.add(tool_id)
+            result_text = _acp_tool_result(update)
+            self._resolve_tool(tool_id, failed=failed, result_text=result_text)
+
+    def on_notification(self, method: str, params: dict[str, Any]) -> None:
+        """Ingest JSON-RPC notifications from ``agy acp`` (``session/update``)."""
+        self.last_seen = time.monotonic()
+        if method != "session/update" or not self.active:
+            return
+        sid = str(params.get("sessionId") or "")
+        if self.session_id and sid and sid != self.session_id:
+            return
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        kind = str(update.get("sessionUpdate") or "").strip()
+        if kind == "agent_thought_chunk":
+            self._thinking(_acp_text_content(update.get("content")))
+        elif kind == "agent_message_chunk":
+            self._text(_acp_text_content(update.get("content")))
+        elif kind in ("tool_call", "tool_call_update"):
+            self._acp_tool_update(update)
+        elif kind == "usage_update":
+            used = _num(update, "used")
+            size = _num(update, "size")
+            if used > 0:
+                self._last_step_context_tokens = used
+            if size > 0:
+                self._acp_context_limit = size
+        elif kind == "plan":
+            label = _acp_plan_status(update.get("entries"))
+            if label and label != self._last_status:
+                self._last_status = label
+                self._emit({"type": "status", "text": label})
+
+    def ingest_acp_prompt_result(self, response: dict[str, Any]) -> None:
+        """Populate ``self.usage`` from an ACP ``session/prompt`` response."""
+        if not isinstance(response, dict):
+            return
+        raw = response.get("usage")
+        if not isinstance(raw, dict):
+            meta = response.get("_meta")
+            raw = meta.get("usage") if isinstance(meta, dict) else None
+        if not isinstance(raw, dict) or not raw:
+            return
+        inp = _num(raw, "inputTokens", "input_tokens")
+        out = _num(raw, "outputTokens", "output_tokens")
+        cache_read = _num(raw, "cachedReadTokens", "cache_read_tokens")
+        cache_write = _num(raw, "cachedWriteTokens", "cache_write_tokens")
+        num_turns = _num(raw, "numTurns", "num_turns") or max(1, self._tool_turn_count + 1)
+        context_tokens = self._last_step_context_tokens or (inp + cache_read + cache_write)
+        payload: dict[str, Any] = {
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "context_tokens": context_tokens,
+            "cost_usd": None,
+            "num_turns": num_turns,
+            "model": self.model,
+        }
+        limit = self._acp_context_limit or _inferred_context_limit(self.model)
+        if limit:
+            payload["context_limit"] = limit
+        self.usage = payload
+
 
 def _cfg(settings: Any = None) -> dict[str, Any]:
     try:
@@ -1007,6 +1321,89 @@ def _cfg(settings: Any = None) -> dict[str, Any]:
         return coding_agent_cfg(settings, AGENT_ID)
     except Exception:
         return {}
+
+
+def _refuse_permission(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    if method != "session/request_permission":
+        raise AcpMethodNotFound(f"Unsupported ACP client method: {method}")
+    # ponytail: auto-approve off refuses every ask (as headless `agy -p` did); a panel prompt if people want one.
+    return {"outcome": {"outcome": "cancelled"}}
+
+
+def acp_turn(*, binary: str, cwd: str, env: dict[str, str], conv_id: str, run_id: str, push: Any,
+             model: str, effort: str, prompt_text: str, session_id: str, auto_approve: bool, add_dir: str,
+             extra_dirs: list[str], extra_args: str, cancel: threading.Event | None,
+             timeout_s: float) -> CodingAgentLaunchResult:
+    """One turn on Google's ``agy acp``: thoughts, full tool args and usage stream live."""
+    state = AgyStream(conv_id, run_id, push, model=model)
+    stop = threading.Event()
+    stalled = watch_stall(state, stop, cancel)
+    client = JsonRpcStdioClient(
+        argv=build_acp_argv(binary=binary, auto_approve=auto_approve, add_dir=add_dir,
+                            extra_dirs=extra_dirs, extra_args=extra_args),
+        cwd=cwd, env_extra=env, notification_handler=state.on_notification,
+        request_handler=_refuse_permission, cancel=stop)
+    deadline = time.monotonic() + timeout_s if timeout_s > 0 else None
+
+    def short() -> float:
+        limit = time.monotonic() + _HANDSHAKE_TIMEOUT_S
+        return min(limit, deadline) if deadline else limit
+
+    sid = (session_id or "").strip()
+    status, error = "done", ""
+    try:
+        client.request("initialize", {
+            "protocolVersion": ACP_PROTOCOL_VERSION,
+            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+            "clientInfo": {"name": "UEFN-Ducky", "version": "1"},
+        }, deadline=short())
+        where = str(Path(cwd).resolve()) if cwd else os.getcwd()
+        if sid:
+            client.request("session/resume", {"sessionId": sid, "cwd": where, "mcpServers": []}, deadline=short())
+        else:
+            sid = str(client.request("session/new", {"cwd": where, "mcpServers": []},
+                                     deadline=short()).get("sessionId") or "")
+            if not sid:
+                raise AcpProtocolError("Antigravity session/new returned no sessionId")
+        state.session_id = sid
+        mid = (model or "").strip()
+        if mid and mid.lower() not in ("auto", "default"):
+            client.request("session/set_model", {"sessionId": sid, "modelId": mid}, deadline=short())
+        eff = _normalize_effort(effort)
+        if eff and not _model_has_effort_suffix(mid):
+            try:
+                client.request("session/set_config_option",
+                               {"sessionId": sid, "configId": "thought_level", "value": eff}, deadline=short())
+            except AcpRemoteError:
+                pass  # a level this model lacks (e.g. xhigh on Claude): it keeps its own default
+        state.mark_turn_start()
+        response = client.request("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt_text}]},
+                                  deadline=deadline, cancel_session_id=sid)
+        state.ingest_acp_prompt_result(response)
+        if str(response.get("stopReason") or "") == "cancelled":
+            status, error = "cancelled", "Cancelled"
+    except AcpCancelled as exc:
+        status, error = "cancelled", str(exc)
+    except AcpTimeout as exc:
+        status, error = "timeout", f"{LABEL} timed out ({exc})."
+    except (AcpError, OSError) as exc:
+        status, error = "error", str(exc).strip() or f"{LABEL} failed."
+        if session_id and any(m in error.lower() for m in STALE_SESSION_MARKERS):
+            sid = ""
+    finally:
+        stop.set()
+        client.close()
+    state.active = False
+    state.finish_unresolved_tools(cancelled=status == "cancelled")
+    blocks = state.finalize_blocks()
+    streamed_all = "".join(state.text_parts).strip()
+    reply = state.trailing_text() or ("" if blocks else streamed_all)
+    out = CodingAgentLaunchResult(ok=status == "done", upstream_session_id=sid, reply_text=reply,
+                                  output_tail="" if status == "done" else client.stderr_tail[-4000:],
+                                  error=error, status=status, streamed=bool(streamed_all) or bool(blocks),
+                                  usage=state.usage, blocks=blocks)
+    out.stalled = stalled.is_set()  # type: ignore[attr-defined]
+    return out
 
 
 class AntigravityAdapter:
@@ -1048,7 +1445,9 @@ class AntigravityAdapter:
             if not binary:
                 return CodingAgentLaunchResult(ok=False, status="error",
                                                error=agy_cli.install_status() or "Antigravity could not be installed.")
-        run_env = {**env, **(merge_mcp(mcp_config_path) if mcp_config_path else {})}
+        child_env = dict(env or {})
+        effort = str(child_env.pop(_EFFORT_ENV, "") or "")
+        run_env = {**child_env, **(merge_mcp(mcp_config_path) if mcp_config_path else {})}
         folder = prompt_dir(conv_id)
         img_suffix, img_dirs = _image_prompt_suffix(image_paths, conv_id)
         full_prompt = prompt + img_suffix
@@ -1056,34 +1455,12 @@ class AntigravityAdapter:
         tails: list[str] = []
 
         def run(sid: str, note: str = "") -> CodingAgentLaunchResult:
-            argv = build_argv(binary=binary, prompt=build_prompt(folder, system_prompt, note + full_prompt,
-                                                                  resumed=bool(sid)),
-                              model=model, extra_args=extra_args, auto_approve=auto, add_dir=str(folder),
-                              extra_dirs=img_dirs, session_id=sid)
-            state = AgyStream(conv_id, run_id, push, model=model)
-            stop = threading.Event()
-            stalled = watch_stall(state, stop, cancel)
-            proc = run_streaming_process(argv=argv, cwd=cwd, env_extra=run_env, conv_id=conv_id,
-                                         on_line=state.on_line, timeout_s=timeout_s, cancel=stop, stdin_data="")
-            stop.set()
-            state.finish_unresolved_tools(cancelled=bool(proc.cancelled or (cancel is not None and cancel.is_set())))
-            blocks = state.finalize_blocks()
-            streamed_all = "".join(state.text_parts).strip()
-            reply = state.trailing_text() or ("" if blocks else (streamed_all or state.final_text))
-            tails[:] = [proc.stderr_tail or "", proc.raw_tail or "", state.error_text]
-            out = finalize_cli_turn(proc=proc, reply=reply, streamed=bool(streamed_all) or bool(blocks),
-                                    blocks=blocks, session_id=sid, new_session=state.session_id or sid,
-                                    usage=state.usage, agent_label=LABEL, timeout_s=timeout_s,
-                                    error_text=state.error_text, stale_session_markers=STALE_SESSION_MARKERS)
-            if state.usage and not getattr(out, "usage", None):
-                out.usage = state.usage
-            # Antigravity stdout is NDJSON: never show raw JSON lines as a fallback reply.
-            out.output_tail = ""
-            raw_tail = str(getattr(proc, "raw_tail", "") or "")
-            if raw_tail and out.error == raw_tail:
-                rc = getattr(proc, "returncode", None)
-                out.error = f"{LABEL} stopped without a reply (exit code {rc})."
-            out.stalled = stalled.is_set()  # type: ignore[attr-defined]
+            out = acp_turn(binary=binary, cwd=cwd, env=run_env, conv_id=conv_id, run_id=run_id, push=push,
+                           model=model, effort=effort, session_id=sid, auto_approve=auto,
+                           prompt_text=build_prompt(folder, system_prompt, note + full_prompt, resumed=bool(sid)),
+                           add_dir=str(folder), extra_dirs=img_dirs, extra_args=extra_args, cancel=cancel,
+                           timeout_s=timeout_s)
+            tails[:] = [str(getattr(out, "output_tail", "") or "")]
             return out
 
         def user_stopped() -> bool:

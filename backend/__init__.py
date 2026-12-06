@@ -34,6 +34,13 @@ def _skills_dir() -> str:
     return str(Path.home() / ".claude" / "skills")
 
 
+def _agy_thinking_env(effort: str) -> dict[str, str]:
+    value = (effort or "").strip().lower()
+    if value not in {"low", "medium", "high", "xhigh", "max"}:
+        return {}
+    return {"DUCKY_AGY_EFFORT": value}
+
+
 def register(api) -> None:
     from . import gemini_cli_adapter as gca
     from .gemini_cli_adapter import GeminiCliAdapter
@@ -83,6 +90,8 @@ def register(api) -> None:
         factory=lambda: aga.AntigravityAdapter(),
         aliases=["agy", "antigravity_cli"],
         skills_dir=_skills_dir,
+        thinking_env=_agy_thinking_env,
+        shows_thinking_effort=True,
         settings_defaults={"enabled": True, "cli_path": "", "default_args": "", "auto_approve": True},
         install_help=_AGY_HELP,
         login=aga.login,

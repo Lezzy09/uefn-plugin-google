@@ -100,9 +100,15 @@ class CodingAgentInfo:
 @dataclass
 class CodingAgentLaunchResult:
     ok: bool = True
+    terminal_session_id: str = ""
+    upstream_session_id: str = ""
+    output_tail: str = ""
+    reply_text: str = ""
     error: str = ""
     status: str = ""
-    reply: str = ""
+    streamed: bool = False
+    usage: dict[str, Any] = field(default_factory=dict)
+    blocks: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _package(name: str) -> _pytypes.ModuleType:

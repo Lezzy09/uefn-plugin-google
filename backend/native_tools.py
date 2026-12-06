@@ -22,12 +22,12 @@ _CANON = {
     **dict.fromkeys(("list_dir", "list_directory", "ls"), "ls"),
 }
 _PATH_KEYS = {
-    "Edit": ("Path", "TargetFile", "file_path", "path"),
-    "Write": ("Path", "TargetFile", "file_path", "path"),
-    "Read": ("Path", "AbsolutePath", "file_path", "path"),
-    "Grep": ("SearchPath", "Path", "path", "dir_path"),
-    "Glob": ("SearchDirectory", "Path", "path", "dir_path"),
-    "ls": ("DirectoryPath", "Path", "path", "dir_path"),
+    "Edit": ("Path", "TargetFile", "AbsolutePath", "file_path", "path"),
+    "Write": ("Path", "TargetFile", "AbsolutePath", "file_path", "path"),
+    "Read": ("Path", "AbsolutePath", "TargetFile", "file_path", "path"),
+    "Grep": ("SearchPath", "Path", "DirectoryPath", "SearchDirectory", "dir_path", "path"),
+    "Glob": ("SearchDirectory", "DirectoryPath", "SearchPath", "Path", "dir_path", "path"),
+    "ls": ("DirectoryPath", "SearchDirectory", "Path", "dir_path", "path"),
 }
 _EDIT_PAIRS = (("Target", "Replacement"), ("TargetContent", "ReplacementContent"), ("old_string", "new_string"))
 
@@ -72,19 +72,34 @@ def normalize_native_tool(name: str, args: dict[str, Any]) -> tuple[str, dict[st
         content = _first(args, "Content", "CodeContent", "content")
         if content is not None:
             out["content"] = content
+    elif canon == "Read":
+        start = _first(args, "StartLine", "start_line", "StartRow")
+        end = _first(args, "EndLine", "end_line", "EndRow")
+        offset = _first(args, "offset", "Offset")
+        limit = _first(args, "limit", "Limit")
+        if start is not None:
+            out["start_line"] = start
+        elif offset is not None:
+            out["start_line"] = offset
+        if end is not None:
+            out["end_line"] = end
+        if offset is not None:
+            out["offset"] = offset
+        if limit is not None:
+            out["limit"] = limit
     elif canon == "Bash":
-        command = _first(args, "CommandLine", "command")
+        command = _first(args, "CommandLine", "command", "cmd")
         if command is not None:
             out["command"] = command
-        desc = _first(args, "toolSummary", "description")
+        desc = _first(args, "toolSummary", "ToolSummary", "description", "Description")
         if desc is not None:
             out["description"] = desc
     elif canon == "Grep":
-        query = _first(args, "Query", "query", "pattern")
+        query = _first(args, "Query", "query", "Pattern", "pattern")
         if query is not None:
-            out["query"] = query
+            out["query"] = out["pattern"] = query
     elif canon == "Glob":
-        pattern = _first(args, "Pattern", "pattern", "query")
+        pattern = _first(args, "Pattern", "pattern", "Query", "query")
         if pattern is not None:
             out["pattern"] = out["query"] = pattern
     return canon, out

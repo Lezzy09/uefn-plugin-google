@@ -416,6 +416,9 @@ class _GeminiStream:
         self.blocks: list[dict[str, Any]] = []
         self._seg_text: list[str] = []
         self._seg_thinking: list[str] = []
+        self._thought_started_at = 0.0
+        self._thought_ended_at = 0.0
+        self._thought_window_start = 0.0
         self.session_id = ""
         self.error_text = ""
         self.usage: dict[str, Any] = {}
@@ -460,6 +463,9 @@ class _GeminiStream:
     def _emit_text(self, chunk: str) -> None:
         if not chunk:
             return
+        if self._seg_thinking and self._thought_ended_at <= 0.0:
+            self._thought_ended_at = time.monotonic()
+        self._thought_window_start = 0.0
         self.text_parts.append(chunk)
         self._seg_text.append(chunk)
         self._queue_delta("text_delta", chunk)
@@ -467,14 +473,33 @@ class _GeminiStream:
     def _emit_thinking(self, chunk: str) -> None:
         if not chunk:
             return
+        if not self._seg_thinking:
+            self._thought_started_at = (
+                self._thought_window_start if self._thought_window_start > 0.0 else time.monotonic()
+            )
+            self._thought_window_start = 0.0
+        self._thought_ended_at = 0.0
         self._seg_thinking.append(chunk)
         self._queue_delta("thinking", chunk)
 
-    def _flush_segments(self) -> None:
+    def _pop_thinking_block(self) -> dict[str, Any] | None:
         thinking = "".join(self._seg_thinking).strip()
-        if thinking:
-            self.blocks.append({"type": "thinking", "text": thinking})
+        started = self._thought_started_at
+        ended = self._thought_ended_at or time.monotonic()
         self._seg_thinking = []
+        self._thought_started_at = 0.0
+        self._thought_ended_at = 0.0
+        if not thinking:
+            return None
+        block: dict[str, Any] = {"type": "thinking", "text": thinking}
+        if started > 0.0:
+            block["duration_ms"] = max(1, int(round((ended - started) * 1000)))
+        return block
+
+    def _flush_segments(self) -> None:
+        thinking_block = self._pop_thinking_block()
+        if thinking_block is not None:
+            self.blocks.append(thinking_block)
         text = "".join(self._seg_text).strip()
         if text:
             self.blocks.append({"type": "text", "text": text})
@@ -485,10 +510,9 @@ class _GeminiStream:
 
     def finalize_blocks(self) -> list[dict[str, Any]]:
         self.flush_stream()
-        thinking = "".join(self._seg_thinking).strip()
-        if thinking:
-            self.blocks.append({"type": "thinking", "text": thinking})
-            self._seg_thinking = []
+        thinking_block = self._pop_thinking_block()
+        if thinking_block is not None:
+            self.blocks.append(thinking_block)
         return self.blocks
 
     def _push_tool_start(self, tool_id: str) -> None:
@@ -556,6 +580,8 @@ class _GeminiStream:
                 "tool": tool_payload,
             }
         )
+        if not self._open_tools:
+            self._thought_window_start = time.monotonic()
 
     def _resolve_tool(self, tool_id: str, *, failed: bool, result_text: str) -> None:
         if tool_id == self._shown_tool:
@@ -594,6 +620,34 @@ class _GeminiStream:
             self._shown_tool = None
         self._open_tools.clear()
 
+    @staticmethod
+    def _extract_thought(data: Any) -> str:
+        """Thought text from a thought event: plain text keys, a nested dict, or Gemini's
+        ``{subject, description}`` thought summary."""
+        if isinstance(data, str):
+            return data
+        if not isinstance(data, dict):
+            return ""
+        subject = str(data.get("subject") or "").strip()
+        description = str(data.get("description") or "").strip()
+        if subject or description:
+            return f"**{subject}** {description}".strip() if subject else description
+        for key in ("content", "text", "thinking", "thought", "delta", "summary", "value"):
+            val = data.get(key)
+            if isinstance(val, (str, dict)) and val:
+                found = _GeminiStream._extract_thought(val)
+                if found:
+                    return found
+        return ""
+
+    @staticmethod
+    def _extract_thought_from_message(data: dict[str, Any]) -> str:
+        for key in ("thought", "thinking", "reasoning"):
+            val = data.get(key)
+            if isinstance(val, (str, dict)) and val:
+                return _GeminiStream._extract_thought(val)
+        return ""
+
     def on_line(self, line: str) -> None:
         self.last_seen = time.monotonic()
         text = (line or "").strip()
@@ -611,15 +665,18 @@ class _GeminiStream:
             if sid:
                 self.session_id = sid
             return
-        if et in ("thought", "thinking", "reasoning"):
-            chunk = str(data.get("content") or data.get("text") or data.get("thinking") or "")
+        if et in ("thought", "thinking", "reasoning", "thought_delta", "thinking_delta"):
+            chunk = self._extract_thought(data)
             self._emit_thinking(chunk)
             return
         if et == "message":
             role = str(data.get("role") or "assistant").lower()
             if role != "assistant":
                 return
-            thought = str(data.get("thought") or data.get("thinking") or "")
+            if data.get("thought") is True:  # a thought part: its content is reasoning, not reply
+                self._emit_thinking(self._extract_thought(data))
+                return
+            thought = self._extract_thought_from_message(data)
             if thought:
                 self._emit_thinking(thought)
             chunk = str(data.get("content") or data.get("text") or "")

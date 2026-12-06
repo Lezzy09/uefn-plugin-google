@@ -467,60 +467,144 @@ def test_limit_errors() -> None:
     assert aga.is_limit_error("RESOURCE_EXHAUSTED: 429") and not aga.is_limit_error("syntax error")
 
 
-def _fake_agy(monkeypatch, tmp_path, hangs: int) -> list[dict[str, Any]]:
-    """agy that goes silent ``hangs`` times (until killed), then answers."""
+# A fake `agy acp`: speaks ACP JSON-RPC over stdio with payloads shaped like the real agy 1.5.25
+# (Dec 2026 probe: tool_call carries name + args + rawInput; prompt result carries usage).
+_FAKE_ACP = r'''
+import json, sys
+log, hangs_file = sys.argv[1], sys.argv[2]
+def send(m): print(json.dumps(m), flush=True)
+def up(sid, u): send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
+for raw in sys.stdin:
+    m = json.loads(raw)
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(m) + "\n")
+    meth, rid = m.get("method"), m.get("id")
+    p = m.get("params") or {}
+    if meth == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif meth == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s-new"}})
+    elif meth in ("session/resume", "session/set_model", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif meth == "session/prompt":
+        sid = p["sessionId"]
+        hangs = int(open(hangs_file).read())
+        if hangs > 0:
+            open(hangs_file, "w").write(str(hangs - 1))
+            for nested in sys.stdin:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(nested)
+                if json.loads(nested).get("method") == "session/cancel":
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+                    break
+            continue
+        up(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Reading the file."}})
+        args = {"AbsolutePath": "C:/p/Header.tsx", "StartLine": 1, "EndLine": 450}
+        up(sid, {"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "view_file", "args": args,
+                 "rawInput": args, "status": "in_progress", "kind": "read"})
+        up(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "name": "view_file", "args": args,
+                 "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "ok"}}]})
+        up(sid, {"sessionUpdate": "usage_update", "used": 14368, "size": 1000000})
+        up(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn",
+              "usage": {"inputTokens": 5403, "outputTokens": 135, "cachedReadTokens": 8830}}})
+'''
+
+
+def _fake_agy(monkeypatch, tmp_path, hangs: int):
+    """`agy acp` that goes silent ``hangs`` times (until cancelled), then answers. Returns a reader of
+    the requests each run got, one list per run."""
     import functools
-    from types import SimpleNamespace
+    import sys
 
-    calls: list[dict[str, Any]] = []
+    script = tmp_path / "fake_acp.py"
+    script.write_text(_FAKE_ACP, encoding="utf-8")
+    hangs_file = tmp_path / "hangs"
+    hangs_file.write_text(str(hangs), encoding="utf-8")
+    logs: list[Any] = []
 
-    def fake(**kw: Any) -> SimpleNamespace:
-        calls.append(kw)
-        if len(calls) <= hangs:
-            assert kw["cancel"].wait(5), "the watchdog never killed a silent agy"
-            return SimpleNamespace(cancelled=True, stderr_tail="", raw_tail="")
-        kw["on_line"](json.dumps({"event": "result", "result": {"conversation_id": "c2", "status": "SUCCESS",
-                                                               "response": "done"}}))
-        return SimpleNamespace(cancelled=False, stderr_tail="", raw_tail="")
+    def argv(**kw: Any) -> list[str]:
+        log = tmp_path / f"run{len(logs)}.ndjson"
+        logs.append(log)
+        return [sys.executable, str(script), str(log), str(hangs_file)]
 
-    monkeypatch.setattr(aga, "run_streaming_process", fake)
-    monkeypatch.setattr(aga, "finalize_cli_turn", lambda *, proc, reply, **kw: aga.CodingAgentLaunchResult(
-        ok=not proc.cancelled, status="cancelled" if proc.cancelled else "ok", reply=reply))
-    monkeypatch.setattr(aga, "watch_stall", functools.partial(aga.watch_stall, idle_s=0.05, poll=0.01))
+    monkeypatch.setattr(aga, "build_acp_argv", argv)
+    monkeypatch.setattr(aga, "watch_stall", functools.partial(aga.watch_stall, idle_s=0.3, poll=0.02))
     monkeypatch.setattr(agy_cli, "resolve_bin", lambda override="": "agy")
     monkeypatch.setattr(aga, "prompt_dir", lambda conv_id: tmp_path)
-    return calls
+
+    def runs() -> list[list[dict[str, Any]]]:
+        return [[json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+                for p in logs]
+    return runs
+
+
+def _req(run: list[dict[str, Any]], method: str) -> dict[str, Any]:
+    return next(m for m in run if m.get("method") == method)
 
 
 def _launch(**kw: Any):
-    return aga.AntigravityAdapter().launch(prompt="fix the lag", system_prompt="sys", cwd=".", conv_id="chat1",
-                                           model="", mcp_config_path="", extra_args="", cli_path="", env={},
-                                           push=lambda e: None, session_id="c1", **kw)
+    args = {"prompt": "fix the lag", "system_prompt": "sys", "cwd": ".", "conv_id": "chat1", "model": "",
+            "mcp_config_path": "", "extra_args": "", "cli_path": "", "env": {}, "push": lambda e: None,
+            "session_id": "c1", **kw}
+    return aga.AntigravityAdapter().launch(**args)
+
+
+def test_acp_turn_streams_thoughts_with_duration_and_full_tool_args(monkeypatch, tmp_path) -> None:
+    runs = _fake_agy(monkeypatch, tmp_path, hangs=0)
+    events: list[dict[str, Any]] = []
+    result = _launch(session_id="", model="gemini-4-neon-low", env={"DUCKY_AGY_EFFORT": "high"},
+                     push=events.append)
+    assert result.ok and result.upstream_session_id == "s-new" and result.reply_text == "done"
+    thinking, tool = result.blocks[0], result.blocks[1]
+    assert thinking["type"] == "thinking" and thinking["text"] == "Reading the file."
+    assert thinking["duration_ms"] >= 1
+    assert tool["name"] == "Read"
+    assert tool["arguments"]["file_path"] == "C:/p/Header.tsx"
+    assert (tool["arguments"]["start_line"], tool["arguments"]["end_line"]) == (1, 450)
+    assert any(e.get("type") == "thinking" or "thinking" in str(e.get("kind", "")) for e in events)
+    assert result.usage["input_tokens"] == 5403 and result.usage["context_tokens"] == 14368
+    assert result.usage["context_limit"] == 1000000
+    run = runs()[0]
+    assert _req(run, "session/set_model")["params"]["modelId"] == "gemini-4-neon-low"
+    assert not [m for m in run if m.get("method") == "session/set_config_option"]  # -low already says it
+
+
+def test_acp_effort_sets_thought_level_for_plain_models(monkeypatch, tmp_path) -> None:
+    runs = _fake_agy(monkeypatch, tmp_path, hangs=0)
+    assert _launch(session_id="", model="auto", env={"DUCKY_AGY_EFFORT": "xhigh"}).ok
+    run = runs()[0]
+    assert _req(run, "session/set_config_option")["params"] == {"sessionId": "s-new", "configId": "thought_level",
+                                                                 "value": "xhigh"}
+    assert not [m for m in run if m.get("method") == "session/set_model"]
 
 
 def test_a_silent_agy_is_restarted_once_in_a_fresh_conversation(monkeypatch, tmp_path) -> None:
-    calls = _fake_agy(monkeypatch, tmp_path, hangs=1)
+    runs = _fake_agy(monkeypatch, tmp_path, hangs=1)
     result = _launch()
-    assert result.ok and len(calls) == 2
-    assert "--conversation" in calls[0]["argv"] and "--conversation" not in calls[1]["argv"]
-    prompt = calls[1]["argv"][calls[1]["argv"].index("-p") + 1]
+    first, second = runs()
+    assert result.ok
+    assert _req(first, "session/resume")["params"]["sessionId"] == "c1"
+    assert _req(first, "session/cancel")["params"]["sessionId"] == "c1"
+    assert not [m for m in second if m.get("method") == "session/resume"]
+    prompt = _req(second, "session/prompt")["params"]["prompt"][0]["text"]
     assert 'ducky_read_chat(conv_id="chat1")' in prompt and "fix the lag" in prompt
 
 
 def test_two_stalls_end_with_a_clear_error_never_a_third_run(monkeypatch, tmp_path) -> None:
-    calls = _fake_agy(monkeypatch, tmp_path, hangs=2)
+    runs = _fake_agy(monkeypatch, tmp_path, hangs=2)
     result = _launch()
-    assert not result.ok and result.error == aga.STALLED and len(calls) == 2
+    assert not result.ok and result.error == aga.STALLED and len(runs()) == 2
 
 
 def test_the_persons_stop_is_never_retried(monkeypatch, tmp_path) -> None:
     import threading
 
-    calls = _fake_agy(monkeypatch, tmp_path, hangs=1)
+    runs = _fake_agy(monkeypatch, tmp_path, hangs=1)
     stop = threading.Event()
     stop.set()
     result = _launch(cancel=stop)
-    assert len(calls) == 1 and result.error != aga.STALLED
+    assert len(runs()) == 1 and result.error != aga.STALLED
 
 
 def test_a_running_tool_gets_the_longer_limit() -> None:
