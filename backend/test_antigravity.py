@@ -27,186 +27,149 @@ def test_plugin_json_lists_the_agent() -> None:
     assert "antigravity" in [a["id"] for a in manifest["contributes"]["llm.coding_agents"]]
 
 
-def _up(i: int, state: str, kind: str, **kw: Any) -> dict[str, Any]:
-    return {"event": "step_update", "step_update": {"conversation_id": "conv-9", "step_index": i,
-                                                    "state": state, "step_type": kind, **kw}}
+def _acp(s: aga.AgyStream, *updates: dict[str, Any], session: str = "s1") -> None:
+    """Feed `agy acp` session/update notifications (shapes from a live agy 1.5.25 probe)."""
+    for update in updates:
+        s.on_notification("session/update", {"sessionId": session, "update": update})
 
 
-def test_stream_as_agy_prints_it() -> None:
-    """Lines as `agy -p … --output-format stream-json` prints them: matches Ducky's
-    Claude Code / Codex 1:1 event & persisted block contract."""
+def _thought(text: str) -> dict[str, Any]:
+    return {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": text}}
+
+
+def _msg(text: str) -> dict[str, Any]:
+    return {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+
+
+def _call(tid: str, name: str, args: dict[str, Any] | None = None, status: str = "in_progress",
+          **kw: Any) -> dict[str, Any]:
+    update = {"sessionUpdate": "tool_call" if status == "in_progress" else "tool_call_update",
+              "toolCallId": tid, "name": name, "status": status, **kw}
+    if args is not None:
+        update["args"] = update["rawInput"] = args
+    return update
+
+
+def _out(text: str) -> list[dict[str, Any]]:
+    return [{"type": "content", "content": {"type": "text", "text": text}}]
+
+
+def test_acp_stream_matches_duckys_event_and_block_contract() -> None:
+    """Matches Ducky's Claude Code / Codex 1:1 live events and persisted blocks."""
     events: list[dict[str, Any]] = []
-    s = aga.AgyStream("c1", "r1", events.append)
-    tool = {
-        "name": "call_mcp_tool",
-        "parameters": {"ServerName": "uefn", "ToolName": "workspace_find", "Arguments": {"pattern": "*.verse"}},
-    }
-    for line in [
-        {"event": "init", "conversation_id": "conv-9", "init": {"model": "gemini-4-neon-low"}},
-        _up(0, "DONE", "user_input"),
-        _up(1, "DONE", "system_message"),
-        _up(2, "DONE", "agent_response", usage={"input_tokens": 90, "cache_read_tokens": 30}),
-        _up(3, "ACTIVE", "tool", tool_name="call_mcp_tool", tool_info=tool),
-        _up(3, "DONE", "tool", tool_name="call_mcp_tool", tool_info={**tool, "output": "a.verse"}),
-        _up(3, "DONE", "tool", tool_name="call_mcp_tool", tool_info={**tool, "output": "again"}),
-        _up(4, "ACTIVE", "agent_response", text_delta="Found"),
-        _up(4, "DONE", "agent_response", text_delta=" it.\n"),
-        {"event": "result", "result": {"conversation_id": "conv-9", "status": "SUCCESS", "response": "Found it.\n",
-                                       "usage": {"input_tokens": 120, "output_tokens": 8, "cache_read_tokens": 40}}},
-    ]:
-        s.on_line(json.dumps(line))
-    s.on_line("not json")
+    s = aga.AgyStream("c1", "r1", events.append, model="gemini-4-neon-low")
+    s.session_id = "s1"
+    wrapped = {"ServerName": "uefn", "ToolName": "workspace_find", "Arguments": {"pattern": "*.verse"}}
+    _acp(s,
+         {"sessionUpdate": "available_commands_update", "availableCommands": []},
+         {"sessionUpdate": "usage_update", "used": 120, "size": 1000000},
+         _call("t1", "call_mcp_tool", wrapped),
+         _call("t1", "call_mcp_tool", wrapped, status="completed", content=_out("a.verse")),
+         _call("t1", "call_mcp_tool", wrapped, status="completed", content=_out("again")),
+         _msg("Found"), _msg(" it.\n"))
+    _acp(s, _msg("other chat"), session="s2")  # another session's update is never mixed in
+    s.on_notification("session/other", {"sessionId": "s1"})
+    s.ingest_acp_prompt_result({"stopReason": "end_turn",
+                                "usage": {"inputTokens": 120, "outputTokens": 8, "cachedReadTokens": 40}})
     blocks = s.finalize_blocks()
     kinds = [e["type"] for e in events]
-    assert kinds[0] == "status" and kinds[-1] == "status"
-    assert [k for k in kinds if k in ("tool", "tool_done")] == ["tool", "tool_done"]  # repeated done & system_message ignored
+    assert [k for k in kinds if k in ("tool", "tool_done")] == ["tool", "tool_done"]  # repeated done ignored
+    s.flush_stream()
     assert "".join(e["text"] for e in events if e["type"] == "text_delta") == "Found it.\n"
-    tool_open, tool_close = events[1], events[2]
+    tool_open, tool_close = events[0], events[1]
     assert tool_open["tool"] == {"name": "workspace_find", "arguments": {"pattern": "*.verse"}, "status": "pending"}
-    assert tool_close["success"] is True
-    assert tool_close["tool"]["name"] == "workspace_find"
-    assert tool_close["tool"]["arguments"] == {"pattern": "*.verse"}
-    assert tool_close["tool"]["result"] == "a.verse"
-    assert tool_close["tool"]["status"] == "success"
-    assert tool_close["tool"]["durationMs"] >= 1
+    assert tool_close["success"] is True and tool_close["tool"]["result"] == "a.verse"
+    assert tool_close["tool"]["status"] == "success" and tool_close["tool"]["durationMs"] >= 1
     assert all(e["conv_id"] == "c1" and e["run_id"] == "r1" for e in events)
-    assert len(blocks) == 1 and blocks[0]["type"] == "tool_call"
-    assert blocks[0]["name"] == "workspace_find"
+    assert len(blocks) == 1 and blocks[0]["name"] == "workspace_find"
     assert blocks[0]["arguments"] == {"pattern": "*.verse"}
-    assert blocks[0]["duration_ms"] >= 1
-    assert blocks[0]["result"] == {"ok": True, "data": "a.verse", "hint": ""}
-    assert blocks[0]["status"] == "success"
+    assert blocks[0]["result"] == {"ok": True, "data": "a.verse", "hint": ""} and blocks[0]["status"] == "success"
     assert s.trailing_text() == "Found it."
-    assert "".join(s.text_parts) == "Found it.\n" and s.session_id == "conv-9"
     assert s.usage["input_tokens"] == 120 and s.usage["output_tokens"] == 8 and s.usage["cache_read_tokens"] == 40
     assert s.usage["context_tokens"] == 120 and s.usage["model"] == "gemini-4-neon-low"
     assert s.usage["context_limit"] == 1_000_000
-    assert s.error_text == ""
 
 
-def test_interleaved_thinking_text_and_tools_break_out_and_skip_system_messages() -> None:
-    events: list[dict[str, Any]] = []
-    s = aga.AgyStream("c2", "r2", events.append)
-    for line in [
-        _up(0, "DONE", "system_message"),
-        _up(1, "DONE", "checkpoint"),
-        _up(2, "ACTIVE", "agent_thought", thinking_delta="Checking files first."),
-        _up(3, "ACTIVE", "agent_response", text_delta="Let me inspect Content/Verse."),
-        _up(4, "ACTIVE", "tool", tool_name="workspace_list_dir", tool_info={"parameters": {"path": "Content/Verse"}}),
-        _up(4, "DONE", "tool", tool_name="workspace_list_dir", tool_info={"output": "Doors/\nXP/"}),
-        _up(5, "ACTIVE", "agent_response", text_delta="Now reading walkup_door.verse."),
-        _up(6, "ACTIVE", "tool", tool_name="workspace_read_file", tool_info={"parameters": {"path": "Doors/walkup_door.verse"}}),
-        _up(6, "DONE", "tool", tool_name="workspace_read_file", tool_info={"output": "using { /Fortnite.com }"}),
-        _up(7, "ACTIVE", "agent_response", text_delta="All clear!"),
-    ]:
-        s.on_line(json.dumps(line))
+def test_interleaved_thinking_text_and_tools_break_out_with_thought_durations() -> None:
+    s = aga.AgyStream("c2", "r2", lambda e: None)
+    s.mark_turn_start()
+    _acp(s,
+         _thought("Checking files first."),
+         _msg("Let me inspect Content/Verse."),
+         _call("t1", "workspace_list_dir", {"path": "Content/Verse"}),
+         _call("t1", "workspace_list_dir", status="completed", content=_out("Doors/\nXP/")),
+         _thought("Now the door."),
+         _msg("Now reading walkup_door.verse."),
+         _call("t2", "mcp_uefn_workspace_read_file", {"path": "Doors/walkup_door.verse"}),
+         _call("t2", "mcp_uefn_workspace_read_file", status="completed", content=_out("using { /Fortnite.com }")),
+         _msg("All clear!"))
     blocks = s.finalize_blocks()
-    assert [b["type"] for b in blocks] == ["thinking", "text", "tool_call", "text", "tool_call"]
-    assert blocks[0]["text"] == "Checking files first."
-    assert blocks[1]["text"] == "Let me inspect Content/Verse."
+    assert [b["type"] for b in blocks] == ["thinking", "text", "tool_call", "thinking", "text", "tool_call"]
+    assert blocks[0]["text"] == "Checking files first." and blocks[0]["duration_ms"] >= 1
+    assert blocks[3]["text"] == "Now the door." and blocks[3]["duration_ms"] >= 1
     assert blocks[2]["name"] == "workspace_list_dir" and blocks[2]["arguments"] == {"path": "Content/Verse"}
-    assert blocks[3]["text"] == "Now reading walkup_door.verse."
-    assert blocks[4]["name"] == "workspace_read_file"
+    assert blocks[5]["name"] == "workspace_read_file"
     assert s.trailing_text() == "All clear!"
-    assert not any(e.get("tool", {}).get("name") in ("system_message", "checkpoint") for e in events)
 
 
 def test_parallel_tools_pair_positionally_and_merge_late_mcp_args() -> None:
     events: list[dict[str, Any]] = []
     s = aga.AgyStream("c3", "r3", events.append)
-    for line in [
-        _up(1, "ACTIVE", "tool", tool_name="call_mcp_tool", tool_info={}),
-        _up(2, "ACTIVE", "tool", tool_name="workspace_list_dir", tool_info={"parameters": {"path": "Content"}}),
-        # Second tool finishes first: must wait until first tool's chip closes.
-        _up(2, "DONE", "tool", tool_name="workspace_list_dir", tool_info={"output": "Verse/"}),
-        _up(1, "DONE", "tool", tool_name="call_mcp_tool", tool_info={
-            "parameters": {"ServerName": "uefn", "ToolName": "ducky_get_status", "Arguments": {}},
-            "output": {"content": [{"type": "text", "text": "online"}]},
-        }),
-    ]:
-        s.on_line(json.dumps(line))
+    _acp(s,
+         _call("t1", "call_mcp_tool"),
+         _call("t2", "workspace_list_dir", {"path": "Content"}),
+         # Second tool finishes first: it must wait until the first tool's chip closes.
+         _call("t2", "workspace_list_dir", status="completed", content=_out("Verse/")),
+         _call("t1", "call_mcp_tool", {"ServerName": "uefn", "ToolName": "ducky_get_status", "Arguments": {}},
+               status="completed", rawOutput={"content": [{"type": "text", "text": "online"}]}))
     tool_events = [(e["type"], e["tool"]["name"]) for e in events if e["type"] in ("tool", "tool_done")]
-    assert tool_events == [
-        ("tool", "call_mcp_tool"),
-        ("tool_done", "ducky_get_status"),
-        ("tool", "workspace_list_dir"),
-        ("tool_done", "workspace_list_dir"),
-    ]
-    blocks = s.finalize_blocks()
-    assert [(b["name"], b["result"]["data"]) for b in blocks] == [
-        ("ducky_get_status", "online"),
-        ("workspace_list_dir", "Verse/"),
-    ]
+    assert tool_events == [("tool", "call_mcp_tool"), ("tool_done", "ducky_get_status"),
+                           ("tool", "workspace_list_dir"), ("tool_done", "workspace_list_dir")]
+    assert [(b["name"], b["result"]["data"]) for b in s.finalize_blocks()] == [
+        ("ducky_get_status", "online"), ("workspace_list_dir", "Verse/")]
 
 
-def test_internal_focus_and_steps_emit_status_not_tool_cards() -> None:
+def test_internal_focus_steps_and_plan_emit_status_not_tool_cards() -> None:
     events: list[dict[str, Any]] = []
     s = aga.AgyStream("c4", "r4", events.append)
-    for line in [
-        _up(1, "ACTIVE", "tool", tool_name="update_focus", tool_info={"parameters": {"focus": "Inspecting Verse files"}}),
-        _up(1, "DONE", "tool", tool_name="update_focus", tool_info={"output": "OK"}),
-        _up(2, "DONE", "tool", tool_name="update_steps", tool_info={"parameters": {"steps": [
-            {"title": "Read files", "status": "done"},
-            {"title": "Fix bug", "status": "in_progress"},
-        ]}}),
-    ]:
-        s.on_line(json.dumps(line))
+    _acp(s,
+         _call("t1", "update_focus", {"focus": "Inspecting Verse files"}),
+         _call("t1", "update_focus", status="completed", content=_out("OK")),
+         _call("t2", "update_steps", {"steps": [{"title": "Read files", "status": "done"},
+                                                {"title": "Fix bug", "status": "in_progress"}]}, status="completed"),
+         {"sessionUpdate": "plan", "entries": [{"content": "Fix bug", "status": "completed"},
+                                               {"content": "Test", "status": "in_progress"}]})
     assert [e for e in events if e["type"] in ("tool", "tool_done")] == []
     assert [e["text"] for e in events if e["type"] == "status"] == [
-        "Inspecting Verse files",
-        "Plan 1/2 · Fix bug",
-    ]
+        "Inspecting Verse files", "Plan 1/2 · Fix bug", "Plan 1/2 · Test"]
     assert s.finalize_blocks() == []
 
 
-def test_result_text_used_when_nothing_streamed_and_errors_kept() -> None:
-    s = aga.AgyStream("c", "r", lambda e: None)
-    s.on_line(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Hi.\n"}}))
-    assert s.text_parts == ["Hi."]
-    s.on_line(json.dumps({"event": "error", "error": {"message": "boom"}}))
-    assert s.error_text == "boom"
-    s.on_line(json.dumps({"event": "result", "result": {"status": "FAILED", "error": "quota exceeded"}}))
-    assert s.error_text == "quota exceeded"
+def test_failed_tool_and_unfinished_tools_close() -> None:
+    events: list[dict[str, Any]] = []
+    s = aga.AgyStream("c5", "r5", events.append)
+    _acp(s, _call("t1", "run_command", {"CommandLine": "ls"}),
+         _call("t1", "run_command", status="failed", rawOutput="permission denied"),
+         _call("t2", "view_file", {"AbsolutePath": "a.py"}))
+    s.finish_unresolved_tools(cancelled=True)
+    done = [e["tool"] for e in events if e["type"] == "tool_done"]
+    assert [(d["name"], d["status"]) for d in done] == [("Bash", "error"), ("Read", "error")]
+    assert done[0]["result"] == "permission denied" and "Cancelled" in done[1]["result"]
 
-def test_argv() -> None:
-    argv = aga.build_argv(binary="agy", prompt="hi", model="gemini-3-pro", extra_args="--foo 1",
-                          auto_approve=True, add_dir="D", session_id="conv-9")
-    assert argv[:5] == ["agy", "-p", "hi", "--output-format", "stream-json"]
-    assert argv[argv.index("--model") + 1] == "gemini-3-pro"
-    assert argv[argv.index("--conversation") + 1] == "conv-9"
-    assert "--dangerously-skip-permissions" in argv and argv[-2:] == ["--foo", "1"]
-    plain = aga.build_argv(binary="agy", prompt="hi", model="auto", extra_args="", auto_approve=False)
-    assert "--model" not in plain and "--conversation" not in plain and "--dangerously-skip-permissions" not in plain
 
+def test_acp_argv_uses_only_documented_flags() -> None:
+    from backend.agy_acp import build_acp_argv
+
+    argv = build_acp_argv(binary="agy", auto_approve=True, add_dir="D", extra_dirs=["D", "E"],
+                          extra_args="--model x --output-format stream-json -c --foo 1")
+    assert argv == ["agy", "acp", "--dangerously-skip-permissions", "--add-dir", "D", "--add-dir", "E", "--foo", "1"]
+    assert build_acp_argv(binary="agy", auto_approve=False) == ["agy", "acp"]
 
 def test_system_prompt_and_long_message_go_in_files(tmp_path) -> None:
     text = aga.build_prompt(tmp_path, "Be Ducky.", "x" * (aga.ARG_PROMPT_MAX + 1), resumed=False)
     assert (tmp_path / "instructions.md").read_text(encoding="utf-8") == "Be Ducky."
     assert (tmp_path / "message.md").is_file() and len(text) < 1000
     assert aga.build_prompt(tmp_path, "Be Ducky.", "hi", resumed=True) == "hi"
-
-
-def test_mcp_merge_keeps_other_servers_and_no_chat_identity(tmp_path) -> None:
-    host = tmp_path / "host.json"
-    bridge = ["node", "bridge.js", "--ducky-run-id", "run-1"]
-    host.write_text(json.dumps({"mcpServers": {"uefn": {
-        "command": "node", "args": ["bridge.js", "--ducky-run-id", "run-1", "--x"],
-        "env": {"DUCKY_CONV_ID": "c1", "DUCKY_BRIDGE_ARGV": json.dumps(bridge), "PATH_EXTRA": "p"}}}}))
-    target = tmp_path / "agy" / "mcp_config.json"
-    target.parent.mkdir()
-    target.write_text(json.dumps({"mcpServers": {"mine": {"command": "x"}}}))
-
-    env = aga.merge_mcp(str(host), target)
-
-    saved = json.loads(target.read_text(encoding="utf-8"))["mcpServers"]
-    assert saved["mine"] == {"command": "x"}
-    assert saved["uefn"]["args"] == ["bridge.js", "--x"]
-    assert "DUCKY_CONV_ID" not in saved["uefn"]["env"] and saved["uefn"]["env"]["PATH_EXTRA"] == "p"
-    assert json.loads(saved["uefn"]["env"]["DUCKY_BRIDGE_ARGV"]) == ["node", "bridge.js"]
-    assert env["DUCKY_CONV_ID"] == "c1"  # the chat's identity rides the agy process instead
-    before = target.stat().st_mtime_ns
-    aga.merge_mcp(str(host), target)  # the same server again: the file is left alone
-    assert target.stat().st_mtime_ns == before
 
 
 def test_models_and_sign_in_state() -> None:

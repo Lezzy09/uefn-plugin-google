@@ -6,10 +6,9 @@ Using ``agy acp`` instead of ``agy -p --output-format stream-json`` streams real
 ``agent_thought_chunk`` summaries, full tool arguments/outputs, live context usage, model
 and thinking-level selection, and clean ``session/resume`` without history replay.
 
-agy reads one MCP config for the whole PC (``~/.gemini/config/mcp_config.json``), so the
-``uefn`` server written there carries no chat identity: each chat's ``DUCKY_*`` identity
-rides the agy process environment, which the bridge it starts inherits. Two chats at
-once never rewrite each other's file.
+``agy acp`` never reads agy's PC-wide ``~/.gemini/config/mcp_config.json``: Ducky's MCP
+servers go in each session's ``mcpServers`` with that chat's own ``DUCKY_*`` identity env,
+so two chats at once never share or race on a file.
 """
 
 from __future__ import annotations
@@ -17,8 +16,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -67,7 +64,6 @@ STALE_SESSION_MARKERS = ("conversation not found", "unknown conversation", "inva
 _LIMIT_RE = re.compile(r"quota exceeded|resource[_ ]exhausted|\b429\b|too many requests|rate limit"
                        r"|exhausted your (?:daily |weekly )?(?:quota|capacity|limit)", re.I)
 ARG_PROMPT_MAX = 6000  # the rest of a message goes in a file: Windows caps a command line at ~32K
-_RUN_ID_FLAG = "--ducky-run-id"
 # A long agy conversation can go silent mid-turn: no output, no exit, no error (Nov 23 2026).
 # ponytail: fixed limits; a tool running counts as alive for longer (a Verse build takes minutes).
 IDLE_S = 240.0
@@ -128,110 +124,6 @@ def watch_stall(state: "AgyStream", stop: threading.Event, user_cancel: threadin
 
 def is_limit_error(text: str) -> bool:
     return isinstance(text, str) and bool(_LIMIT_RE.search(text))
-
-
-def mcp_config_file() -> Path:
-    return Path.home() / ".gemini" / "config" / "mcp_config.json"
-
-
-def _strip_run_id(args: list[Any]) -> list[Any]:
-    out: list[Any] = []
-    skip = False
-    for a in args:
-        if skip:
-            skip = False
-            continue
-        if a == _RUN_ID_FLAG:
-            skip = True
-            continue
-        if isinstance(a, str) and a.startswith(_RUN_ID_FLAG + "="):
-            continue
-        out.append(a)
-    return out
-
-
-def shared_server(server: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
-    """(the block for agy's PC-wide config, the env this chat's agy process carries)."""
-    env = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
-    proc_env = dict(env)
-    block: dict[str, Any] = {k: v for k, v in server.items() if k not in ("env", "args")}
-    block["args"] = _strip_run_id(list(server.get("args") or []))
-    keep = {k: v for k, v in env.items() if not k.startswith("DUCKY_")}
-    bridge = env.get("DUCKY_BRIDGE_ARGV")
-    if bridge:
-        try:
-            keep["DUCKY_BRIDGE_ARGV"] = json.dumps(_strip_run_id(json.loads(bridge)))
-        except (ValueError, TypeError):
-            pass
-    # ponytail: assumes agy hands its own env to the servers it starts (every MCP client
-    # here does); identity in the file instead would race between chats.
-    if keep:
-        block["env"] = keep
-    block["disabled"] = False
-    return block, proc_env
-
-
-_MCP_LOCK = threading.Lock()
-
-
-def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
-    """Write ``target`` atomically with Windows retry on brief sharing conflicts."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2)
-    tmp: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=target.name + ".",
-            suffix=".ducky.tmp",
-            delete=False,
-        ) as stream:
-            tmp = Path(stream.name)
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        for attempt in range(5):
-            try:
-                os.replace(tmp, target)
-                tmp = None
-                break
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) not in (5, 32, 33) or attempt == 4:
-                    raise
-                time.sleep(0.01 * (2**attempt))
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-
-
-def merge_mcp(host_config_path: str, target: Path | None = None) -> dict[str, str]:
-    """Put Ducky's ``uefn`` server in agy's config (the person's other servers stay); returns
-    the env this chat's agy process needs. The file is only rewritten when it changes."""
-    try:
-        servers = json.loads(Path(host_config_path).read_text(encoding="utf-8")).get("mcpServers") or {}
-    except (OSError, ValueError, AttributeError):
-        return {}
-    server = servers.get("uefn") or next(iter(servers.values()), None)
-    if not isinstance(server, dict):
-        return {}
-    block, proc_env = shared_server(server)
-    target = target or mcp_config_file()
-    with _MCP_LOCK:
-        try:
-            current = json.loads(target.read_text(encoding="utf-8"))
-            if not isinstance(current, dict):
-                current = {}
-        except (OSError, ValueError):
-            current = {}
-        mine = current.setdefault("mcpServers", {})
-        if not isinstance(mine, dict):
-            current["mcpServers"] = mine = {}
-        if mine.get("uefn") != block:
-            mine["uefn"] = block
-            _atomic_write_json(target, current)
-    return proc_env
 
 
 def prompt_dir(conv_id: str) -> Path:
@@ -301,27 +193,6 @@ def _normalize_effort(effort: str) -> str:
     return val if val in _VALID_EFFORTS else ""
 
 
-def build_argv(*, binary: str, prompt: str, model: str, extra_args: str, auto_approve: bool,
-               add_dir: str = "", extra_dirs: list[str] | None = None, session_id: str = "") -> list[str]:
-    argv = [binary, "-p", prompt, "--output-format", "stream-json"]
-    mid = (model or "").strip()
-    if mid and mid.lower() not in ("auto", "default"):
-        argv += ["--model", mid]
-    if (session_id or "").strip():
-        argv += ["--conversation", session_id.strip()]
-    if auto_approve:
-        argv.append("--dangerously-skip-permissions")
-    seen_dirs: set[str] = set()
-    for d in ([add_dir] if add_dir else []) + list(extra_dirs or []):
-        ds = str(d or "").strip()
-        if ds and ds not in seen_dirs:
-            seen_dirs.add(ds)
-            argv += ["--add-dir", ds]
-    if (extra_args or "").strip():
-        argv += shlex.split(extra_args, posix=False)
-    return argv
-
-
 def _inferred_context_limit(model: str) -> int:
     """Fallback context window when agy's usage payload omits ``context_window``."""
     mid = (model or "").strip().lower()
@@ -347,83 +218,12 @@ def _num(d: dict[str, Any], *keys: str) -> int:
     return 0
 
 
-_IGNORED_STEP_TYPES = frozenset({
-    "user_input",
-    "system_message",
-    "system",
-    "ephemeral_message",
-    "conversation_history",
-    "checkpoint",
-    "context_checkpoint",
-    "metadata",
-    "init",
-    "result",
-    "noop",
-})
-_THOUGHT_STEP_TYPES = frozenset({
-    "agent_thought",
-    "thought",
-    "thinking",
-    "reasoning",
-    "planner_thought",
-})
-_RESPONSE_STEP_TYPES = frozenset({
-    "agent_response",
-    "planner_response",
-    "assistant_response",
-    "model_response",
-    "text",
-})
-_TOOL_STEP_TYPES = frozenset({
-    "tool",
-    "tool_call",
-    "tool_use",
-    "mcp_tool",
-    "mcp_tool_call",
-    "command",
-    "command_execution",
-    "file_read",
-    "file_write",
-    "file_edit",
-    "code_action",
-    "web_search",
-    "browser_action",
-})
-_DONE_STATES = frozenset({"DONE", "COMPLETED", "COMPLETE", "SUCCESS", "ERROR", "FAILED", "CANCELED", "CANCELLED"})
-_FAIL_STATES = frozenset({"ERROR", "FAILED", "CANCELED", "CANCELLED"})
-
-
 def _normalize_tool_name(raw: str) -> str:
     name = (raw or "").strip()
     for prefix in ("mcp__uefn__", "mcp_uefn_", "default_api:", "uefn:"):  # mcp_uefn_ = agy acp
         if name.startswith(prefix):
             name = name[len(prefix):]
     return name or "tool"
-
-
-def _parse_tool_args(step: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
-    raw: Any = None
-    for container in (info, step):
-        for key in ("parameters", "arguments", "args", "input"):
-            val = container.get(key)
-            if val is not None and val != "" and val != {}:
-                raw = val
-                break
-        if raw is not None:
-            break
-    if isinstance(raw, dict):
-        return dict(raw)
-    if isinstance(raw, str):
-        text = raw.strip()
-        if text.startswith("{"):
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, dict):
-                    return parsed
-            except ValueError:
-                pass
-        return {"raw": text} if text else {}
-    return {"raw": raw} if raw is not None else {}
 
 
 def _flatten_tool_output(value: Any) -> str:
@@ -459,38 +259,6 @@ def _flatten_tool_output(value: Any) -> str:
         except (TypeError, ValueError):
             return str(value)
     return str(value)
-
-
-def _extract_tool_result(step: dict[str, Any], info: dict[str, Any]) -> str:
-    for container in (info, step):
-        for key in ("output", "result", "response", "error"):
-            val = container.get(key)
-            if val is not None and val != "":
-                text = _flatten_tool_output(val)
-                if text:
-                    return truncate_tool_result(text)
-    return ""
-
-
-def _duration_ms_from_step(step: dict[str, Any], info: dict[str, Any]) -> int:
-    for container in (info, step):
-        for key in ("duration_ms", "durationMs", "elapsed_ms", "elapsedMs"):
-            val = container.get(key)
-            try:
-                ms = int(round(float(val)))
-            except (TypeError, ValueError):
-                continue
-            if ms > 0:
-                return ms
-        for key in ("duration_seconds", "durationSeconds", "elapsed_seconds"):
-            val = container.get(key)
-            try:
-                ms = int(round(float(val) * 1000.0))
-            except (TypeError, ValueError):
-                continue
-            if ms > 0:
-                return ms
-    return 0
 
 
 def _acp_text_content(block: Any) -> str:
@@ -653,21 +421,8 @@ def _status_from_internal_tool(name: str, args: dict[str, Any]) -> str | None:
     return None
 
 
-def _is_tool_step(kind: str, step: dict[str, Any], info: dict[str, Any]) -> bool:
-    if kind in _IGNORED_STEP_TYPES or kind in _THOUGHT_STEP_TYPES or kind in _RESPONSE_STEP_TYPES:
-        return False
-    if kind in _TOOL_STEP_TYPES:
-        return True
-    if str(step.get("tool_name") or info.get("name") or info.get("tool_name") or "").strip():
-        return True
-    return any(
-        info.get(k) not in (None, "", {}, [])
-        for k in ("parameters", "arguments", "args", "input", "output", "result", "error")
-    )
-
-
 class AgyStream:
-    """Parses ``agy -p --output-format stream-json`` into Ducky's live panel events and
+    """Turns ``agy acp`` ``session/update`` notifications into Ducky's live panel events and
     persisted block format (matching Claude Code / Codex 1:1):
 
     - Live stream: ``text_delta``, ``thinking``, ``status``, positionally paired ``tool`` / ``tool_done``
@@ -683,7 +438,6 @@ class AgyStream:
         self.conv_id, self.run_id, self.push = conv_id, run_id, push
         self.model = (model or "").strip()
         self.text_parts: list[str] = []
-        self.final_text = ""
         self.blocks: list[dict[str, Any]] = []
         self._seg_text: list[str] = []
         self._seg_thinking: list[str] = []
@@ -692,7 +446,6 @@ class AgyStream:
         self._thought_window_start = 0.0
         self.session_id = ""
         self.active = True
-        self.error_text = ""
         self.usage: dict[str, Any] = {}
         # Active tools keyed by step_index / toolCallId; kept in sync with _open for watch_stall.
         self._open: dict[str, str] = {}
@@ -701,10 +454,6 @@ class AgyStream:
         # Positional chip queue (the panel pairs one open `tool` chip with the next `tool_done`).
         self._shown_tool: str | None = None
         self._tool_queue: list[str] = []
-        # Per-step delta tracking so non-delta DONE snapshots neither duplicate nor go blank.
-        self._delta_text_steps: set[str] = set()
-        self._delta_thought_steps: set[str] = set()
-        self._last_text_step = ""
         # Delta coalescing so rapid token deltas never saturate the WebView message pump.
         self._delta_buf: list[str] = []
         self._delta_kind = "text_delta"
@@ -751,20 +500,12 @@ class AgyStream:
         self._delta_last_flush = time.monotonic()
         self._emit({"type": self._delta_kind, "text": text})
 
-    def _text(self, chunk: str, *, step_id: str = "") -> None:
+    def _text(self, chunk: str) -> None:
         if not chunk:
             return
         if self._seg_thinking and self._thought_ended_at <= 0.0:
             self._thought_ended_at = time.monotonic()
         self._thought_window_start = 0.0
-        if step_id and self._last_text_step and step_id != self._last_text_step:
-            if self.text_parts and not self.text_parts[-1].endswith("\n"):
-                self.text_parts.append("\n\n")
-            if self._seg_text and not self._seg_text[-1].endswith("\n"):
-                self._seg_text.append("\n\n")
-                self._queue_delta("text_delta", "\n\n")
-        if step_id:
-            self._last_text_step = step_id
         self.text_parts.append(chunk)
         self._seg_text.append(chunk)
         self._queue_delta("text_delta", chunk)
@@ -949,240 +690,6 @@ class AgyStream:
             self._push_tool_done(tool_id, failed=failed, result_text=text, explicit_ms=explicit_ms)
             self._shown_tool = None
         self._open.clear()
-
-    # ── event ingestion ─────────────────────────────────────────────────
-
-    def on_line(self, line: str) -> None:
-        self.last_seen = time.monotonic()
-        try:
-            data = json.loads((line or "").strip())
-        except ValueError:
-            return
-        if not isinstance(data, dict):
-            return
-        et = str(data.get("event") or data.get("type") or "").lower()
-        body = data.get(et) if isinstance(data.get(et), dict) else data
-        sid = str(data.get("conversation_id") or body.get("conversation_id") or "")
-        if sid and et in ("init", "result"):
-            self.session_id = sid
-        model = str(body.get("model") or data.get("model") or "").strip()
-        if model:
-            self.model = model
-        if et == "init":
-            label = f"Antigravity initialized · {self.model}" if self.model else "Antigravity initialized…"
-            self._emit({"type": "status", "text": label})
-            return
-        if et == "step_update":
-            self._step(body)
-        elif et == "error":
-            err = data.get("error")
-            msg = err.get("message") if isinstance(err, dict) else err
-            self.error_text = str(msg or data.get("message") or "").strip() or self.error_text
-        elif et == "result":
-            self.flush_stream()
-            usage = body.get("usage")
-            if isinstance(usage, dict):
-                self._ingest_usage(usage, body)
-            status = str(body.get("status") or "SUCCESS").upper()
-            if status not in ("SUCCESS", "OK", "DONE"):
-                err = body.get("error")
-                msg = err.get("message") if isinstance(err, dict) else err
-                self.error_text = str(msg or body.get("message") or f"Antigravity stopped: {body.get('status')}")
-            resp = body.get("response") if body is not data else data.get("result")
-            if isinstance(resp, str) and resp.strip():
-                self.final_text = resp.strip()
-                if not self.text_parts:
-                    self._text(self.final_text)
-                    self.flush_stream()
-            if not self.error_text:
-                self._emit({"type": "status", "text": "Finishing up"})
-
-    def _ingest_step_usage(self, usage: Any) -> None:
-        if not isinstance(usage, dict) or not usage:
-            return
-        inp = _num(usage, "input_tokens", "prompt_tokens")
-        cache_read = _num(usage, "cache_read_tokens", "cached_input_tokens", "cache_read_input_tokens")
-        cache_write = _num(usage, "cache_write_tokens", "cache_creation_input_tokens")
-        window = inp + cache_read + cache_write
-        if window > 0:
-            self._last_step_context_tokens = window
-
-    def _ingest_usage(self, usage: dict[str, Any], body: dict[str, Any]) -> None:
-        inp = _num(usage, "input_tokens", "prompt_tokens")
-        out = _num(usage, "output_tokens", "completion_tokens")
-        cache_read = _num(usage, "cache_read_tokens", "cached_input_tokens", "cache_read_input_tokens")
-        cache_write = _num(usage, "cache_write_tokens", "cache_creation_input_tokens")
-        num_turns = _num(body, "num_turns", "turns") or max(1, self._tool_turn_count + 1)
-        if self._last_step_context_tokens > 0:
-            context_tokens = self._last_step_context_tokens
-        else:
-            try:
-                try:
-                    from backend.plugin_api import estimate_context_window_tokens
-                except ImportError:
-                    from frontend.ui_web.token_usage import estimate_context_window_tokens
-
-                context_tokens = estimate_context_window_tokens(
-                    inp, cache_read, cache_write, num_turns=num_turns
-                )
-            except Exception:
-                context_tokens = max(inp, cache_read)
-        payload: dict[str, Any] = {
-            "input_tokens": inp,
-            "output_tokens": out,
-            "cache_read_tokens": cache_read,
-            "cache_write_tokens": cache_write,
-            "context_tokens": context_tokens,
-            "cost_usd": None,
-            "num_turns": num_turns,
-            "model": self.model,
-        }
-        limit = (
-            _num(usage, "context_window", "context_limit")
-            or _num(body, "context_window", "context_limit")
-            or _inferred_context_limit(self.model)
-        )
-        if limit:
-            payload["context_limit"] = limit
-        self.usage = payload
-
-    def _step(self, step: dict[str, Any]) -> None:
-        sid = str(step.get("step_index", ""))
-        kind = str(step.get("step_type") or "").strip().lower()
-        state = str(step.get("state") or "").strip().upper()
-        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
-
-        # Always skip control/system steps so they never show up as fake 0ms tool cards.
-        if kind in _IGNORED_STEP_TYPES:
-            return
-
-        # Reasoning / thought steps (streamed as thinking, persisted as thinking blocks).
-        if kind in _THOUGHT_STEP_TYPES:
-            delta = str(
-                step.get("thinking_delta")
-                or step.get("thought_delta")
-                or step.get("text_delta")
-                or ""
-            )
-            if delta:
-                if sid:
-                    self._delta_thought_steps.add(sid)
-                self._thinking(delta)
-            elif state in _DONE_STATES and sid not in self._delta_thought_steps:
-                full = str(
-                    step.get("thinking")
-                    or step.get("thought")
-                    or step.get("thought_summary")
-                    or step.get("thinking_text")
-                    or step.get("summary")
-                    or step.get("content")
-                    or step.get("text")
-                    or ""
-                ).strip()
-                if full:
-                    self._thinking(full)
-            return
-
-        # Assistant response steps (may also carry thinking_delta alongside text_delta).
-        if kind in _RESPONSE_STEP_TYPES:
-            self._ingest_step_usage(step.get("usage"))
-            thought_delta = str(step.get("thinking_delta") or step.get("thought_delta") or "")
-            if thought_delta:
-                if sid:
-                    self._delta_thought_steps.add(sid)
-                self._thinking(thought_delta)
-            elif state in _DONE_STATES and sid not in self._delta_thought_steps:
-                self._thinking(
-                    str(
-                        step.get("thinking")
-                        or step.get("thought")
-                        or step.get("thought_summary")
-                        or step.get("thinking_text")
-                        or ""
-                    ).strip()
-                )
-            delta = str(step.get("text_delta") or "")
-            if delta:
-                if sid:
-                    self._delta_text_steps.add(sid)
-                self._text(delta, step_id=sid)
-            elif state in _DONE_STATES and sid not in self._delta_text_steps:
-                full = str(step.get("text") or step.get("response") or "")
-                if full:
-                    self._text(full, step_id=sid)
-            return
-
-        # Ignore unknown non-tool metadata steps (prevents empty `{}` / `0ms` ghost cards).
-        if not _is_tool_step(kind, step, info):
-            return
-
-        raw_name = str(step.get("tool_name") or info.get("name") or info.get("tool_name") or kind or "tool")
-        name = _normalize_tool_name(raw_name)
-        tool_id = sid or f"tool-{len(self._tools) + len(self._closed)}"
-        if tool_id in self._closed:  # agy may repeat a finished step's last update
-            return
-
-        args = _parse_tool_args(step, info)
-        name, args = _unwrap_tool_call(name, args)
-        name, args = normalize_native_tool(name, args)
-
-        internal_status = _status_from_internal_tool(name, args)
-        if internal_status is not None:
-            if internal_status and internal_status != self._last_status:
-                self._last_status = internal_status
-                self._emit({"type": "status", "text": internal_status})
-            if state in _DONE_STATES:
-                self._closed.add(tool_id)
-            return
-
-        if tool_id not in self._tools:
-            # Flush any preceding thinking/narration into blocks so tools break out cleanly.
-            self.flush_stream()
-            self._flush_segments()
-            self._tool_turn_count += 1
-            self._open[tool_id] = name
-            self._tools[tool_id] = {
-                "name": name,
-                "arguments": args,
-                "started_at": time.monotonic(),
-                "started_wall": time.time(),
-            }
-            if self._shown_tool is None:
-                self._push_tool_start(tool_id)
-            else:
-                self._tool_queue.append(tool_id)
-        else:
-            # Merge richer tool name / late-arriving parameters on subsequent ACTIVE/DONE updates.
-            entry = self._tools[tool_id]
-            upgraded_mcp = entry.get("name") == "call_mcp_tool" and name != "call_mcp_tool"
-            if name and (not entry.get("name") or entry.get("name") in ("tool", "call_mcp_tool")):
-                entry["name"] = name
-                self._open[tool_id] = name
-            if upgraded_mcp:
-                entry["arguments"] = args
-            elif args:
-                existing = entry.get("arguments")
-                if not isinstance(existing, dict) or not existing:
-                    entry["arguments"] = args
-                else:
-                    entry["arguments"] = {**existing, **args}
-            entry["name"], entry["arguments"] = normalize_native_tool(entry["name"], entry["arguments"])
-
-        entry = self._tools.get(tool_id)
-        if entry is not None and state not in _DONE_STATES and not entry.get("seeded"):
-            entry["seeded"] = seed_before_edit(entry["name"], entry["arguments"])
-
-        if state in _DONE_STATES:
-            self._closed.add(tool_id)
-            failed = state in _FAIL_STATES or bool(info.get("is_error") or step.get("is_error"))
-            result_text = _extract_tool_result(step, info)
-            explicit_ms = _duration_ms_from_step(step, info)
-            self._resolve_tool(
-                tool_id,
-                failed=failed,
-                result_text=result_text,
-                explicit_ms=explicit_ms,
-            )
 
     # ── ACP notification ingestion (``agy acp``) ────────────────────────
 

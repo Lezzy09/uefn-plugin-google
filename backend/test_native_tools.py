@@ -16,9 +16,16 @@ from backend import gemini_cli_adapter as gca
 from backend.native_tools import normalize_native_tool
 
 
-def _up(i: int, state: str, kind: str, **kw: Any) -> dict[str, Any]:
-    return {"event": "step_update", "step_update": {"conversation_id": "conv-9", "step_index": i,
-                                                    "state": state, "step_type": kind, **kw}}
+def _feed(s: aga.AgyStream, *updates: tuple[str, str, str, dict[str, Any] | None, str]) -> None:
+    """(toolCallId, name, status, args, output) as `agy acp` tool_call / tool_call_update."""
+    for tid, name, status, args, output in updates:
+        update: dict[str, Any] = {"sessionUpdate": "tool_call" if status == "in_progress" else "tool_call_update",
+                                  "toolCallId": tid, "name": name, "status": status}
+        if args is not None:
+            update["args"] = args
+        if output:
+            update["content"] = [{"type": "content", "content": {"type": "text", "text": output}}]
+        s.on_notification("session/update", {"sessionId": "s1", "update": update})
 
 
 @pytest.fixture
@@ -93,12 +100,8 @@ def test_mcp_tools_pass_through(name) -> None:
 def test_agy_edit_breaks_out_with_file_edit_and_seeds_first(host) -> None:
     events: list[dict[str, Any]] = []
     s = aga.AgyStream("c", "r", events.append)
-    edit = {"name": "edit_file", "parameters": {"Path": "a.py", "Target": "x", "Replacement": "y"}}
-    for line in [
-        _up(1, "ACTIVE", "tool", tool_name="edit_file", tool_info=edit),
-        _up(1, "DONE", "tool", tool_name="edit_file", tool_info={**edit, "output": "ok"}),
-    ]:
-        s.on_line(json.dumps(line))
+    edit = {"Path": "a.py", "Target": "x", "Replacement": "y"}
+    _feed(s, ("1", "edit_file", "in_progress", edit, ""), ("1", "edit_file", "completed", edit, "ok"))
     tools = [e for e in events if e["type"] in ("tool", "tool_done")]
     assert [(e["type"], e["tool"]["name"]) for e in tools] == [("tool", "Edit"), ("tool_done", "Edit")]
     assert tools[0]["tool"]["arguments"]["file_path"] == "a.py"
@@ -113,15 +116,12 @@ def test_agy_late_args_are_normalized_and_seeded_before_done(host) -> None:
     events: list[dict[str, Any]] = []
     s = aga.AgyStream("c", "r", events.append)
     args = {"Path": "w.py", "Content": "hello"}
-    for line in [
-        _up(1, "ACTIVE", "tool", tool_name="write_file", tool_info={}),
-        _up(1, "ACTIVE", "tool", tool_name="write_file", tool_info={"parameters": args}),
-        _up(1, "DONE", "tool", tool_name="write_file", tool_info={"parameters": args, "output": "ok"}),
-        _up(2, "ACTIVE", "tool", tool_name="tool", tool_info={}),
-        _up(2, "DONE", "tool", tool_name="run_command",
-            tool_info={"parameters": {"CommandLine": "pytest", "toolSummary": "run tests"}, "output": "1 passed"}),
-    ]:
-        s.on_line(json.dumps(line))
+    _feed(s,
+          ("1", "write_file", "in_progress", None, ""),
+          ("1", "write_file", "pending", args, ""),
+          ("1", "write_file", "completed", args, "ok"),
+          ("2", "tool", "in_progress", None, ""),
+          ("2", "run_command", "completed", {"CommandLine": "pytest", "toolSummary": "run tests"}, "1 passed"))
     done = [e["tool"] for e in events if e["type"] == "tool_done"]
     assert done[0]["name"] == "Write" and done[0]["arguments"]["content"] == "hello"
     assert done[0]["fileEdit"]["path"] == "w.py"
@@ -132,8 +132,7 @@ def test_agy_late_args_are_normalized_and_seeded_before_done(host) -> None:
 
 def test_agy_edit_first_seen_done_is_not_seeded(host) -> None:
     s = aga.AgyStream("c", "r", lambda e: None)
-    s.on_line(json.dumps(_up(1, "DONE", "tool", tool_name="edit_file",
-                             tool_info={"parameters": {"Path": "a.py", "Edits": [{"Target": "x", "Replacement": "y"}]}})))
+    _feed(s, ("1", "edit_file", "completed", {"Path": "a.py", "Edits": [{"Target": "x", "Replacement": "y"}]}, ""))
     assert host == []  # the file is already edited: a seed now would be a wrong baseline
     assert s.finalize_blocks()[0]["arguments"]["new_string"] == "y"
 
@@ -141,9 +140,9 @@ def test_agy_edit_first_seen_done_is_not_seeded(host) -> None:
 def test_agy_unwrapped_mcp_tool_unchanged(host) -> None:
     events: list[dict[str, Any]] = []
     s = aga.AgyStream("c", "r", events.append)
-    tool = {"name": "call_mcp_tool", "parameters": {"ServerName": "uefn", "ToolName": "workspace_edit_file",
-                                                    "Arguments": {"path": "a.verse", "old_text": "1", "new_text": "2"}}}
-    s.on_line(json.dumps(_up(1, "DONE", "tool", tool_name="call_mcp_tool", tool_info={**tool, "output": "ok"})))
+    wrapped = {"ServerName": "uefn", "ToolName": "workspace_edit_file",
+               "Arguments": {"path": "a.verse", "old_text": "1", "new_text": "2"}}
+    _feed(s, ("1", "call_mcp_tool", "completed", wrapped, "ok"))
     done = [e["tool"] for e in events if e["type"] == "tool_done"][0]
     assert done["name"] == "workspace_edit_file"
     assert done["arguments"] == {"path": "a.verse", "old_text": "1", "new_text": "2"}
@@ -166,19 +165,6 @@ def test_gemini_cli_native_tools_normalized(host) -> None:
     assert done[0]["fileEdit"]["path"] == "w.py" and done[1]["fileEdit"] == {"path": "r.py", "old": "a", "new": "b"}
     assert done[2]["arguments"]["path"] == "r.py" and done[3]["arguments"]["command"] == "ls"
     assert [n for n, _ in host] == ["Write", "Edit"]
-
-
-def test_done_response_thinking_fallback_without_duplicates() -> None:
-    events: list[dict[str, Any]] = []
-    s = aga.AgyStream("c", "r", events.append)
-    for line in [
-        _up(1, "DONE", "agent_response", thinking="Plan it.", text="Done."),
-        _up(2, "ACTIVE", "agent_response", thinking_delta="Streamed."),
-        _up(2, "DONE", "agent_response", thinking="Streamed.", text="Again."),
-    ]:
-        s.on_line(json.dumps(line))
-    s.flush_stream()
-    assert "".join(e["text"] for e in events if e["type"] == "thinking") == "Plan it.Streamed."
 
 
 def test_gemini_cli_thoughts_get_a_duration_and_summary_shape() -> None:
