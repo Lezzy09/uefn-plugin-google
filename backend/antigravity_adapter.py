@@ -303,7 +303,7 @@ def _acp_tool_args(update: dict[str, Any]) -> dict[str, Any]:
             if isinstance(item, dict):
                 p = str(item.get("path") or "").strip()
                 if p:
-                    # agy sometimes prefixes Windows paths in locations with a leading '/' (e.g. '/C:/Users/...')
+                    # agy sometimes prefixes Windows paths in locations with a leading '/' (e.g. '/D:/proj/a.py')
                     if len(p) >= 3 and p[0] == "/" and p[2] == ":":
                         p = p[1:]
                     out["path"] = p
