@@ -3,7 +3,7 @@
   "kind": "plugin",
   "version": "1.0.76",
   "label": "Google",
-  "description": "Google Gemini for chats, pictures and video. Adds Google under Settings → LLMs → Providers & Keys, the Antigravity coding agent (it signs in with your Google account and runs on your Google AI plan), Gemini picture and Veo video tools for every ducky (they ask before spending on your key), and Google workflow nodes.",
+  "description": "Google Gemini for chats, pictures and video. Adds Google under Settings → LLMs → Providers & Keys, the Antigravity coding agent (it signs in with your Google account and runs on your Google AI plan), Antigravity Nano Banana image generation and Gemini picture / Veo video tools for every ducky, and Google workflow nodes.",
   "min_app_version": "1.2.45",
   "default_enabled": true,
   "data_sharing": false,
@@ -139,6 +139,47 @@
                 {
                   "id": "gemini-3-pro-image",
                   "label": "gemini-3-pro-image (best quality)"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "antigravity_image",
+          "label": "Antigravity · Nano Banana image",
+          "tool": "antigravity_image",
+          "credits": 0,
+          "cost": "Free with your Google sign-in (Antigravity limits)",
+          "image_arg": "image",
+          "config_fields": [
+            {
+              "id": "size",
+              "label": "Size / aspect ratio (optional)",
+              "type": "select",
+              "options": [
+                {
+                  "id": "",
+                  "label": "Auto"
+                },
+                {
+                  "id": "1024x1024",
+                  "label": "1024×1024 (1:1)"
+                },
+                {
+                  "id": "16:9",
+                  "label": "16:9 (landscape)"
+                },
+                {
+                  "id": "9:16",
+                  "label": "9:16 (portrait)"
+                },
+                {
+                  "id": "4:3",
+                  "label": "4:3"
+                },
+                {
+                  "id": "3:4",
+                  "label": "3:4"
                 }
               ]
             }

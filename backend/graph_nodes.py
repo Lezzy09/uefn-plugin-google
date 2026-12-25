@@ -210,8 +210,8 @@ def generate_image(prompt: str, **options: Any) -> dict[str, Any]:
     return {"path": out["path"], "mime": "image/png"}
 
 
-MEDIA_INTENT = (r"\b(gemini|google|imagen|veo|nano[- ]?banana|image|picture|draw|illustration|concept art"
-                r"|video|clip|animation|trailer)\b")
+MEDIA_INTENT = (r"\b(gemini|google|antigravity|agy|imagen|veo|nano[- ]?banana|image|picture|draw|illustration"
+                r"|concept art|video|clip|animation|trailer)\b")
 PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing"
 # Video on a Gemini API key is Gemini Omni (the Interactions API); some keys also list Veo.
 # Nov 11 2026, on a real key: no Veo model at all, three gemini-omni ones.

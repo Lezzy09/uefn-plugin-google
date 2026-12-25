@@ -85,11 +85,27 @@ def register(api) -> None:
         api.register_panel_rpc("agy_login_open", lambda: agy_cli.reopen_browser())
         api.register_panel_rpc("agy_login_cancel", lambda: agy_cli.cancel_login())
     api.register_ide_hookup("antigravity", label="Antigravity")
+    from . import antigravity_images
     from . import graph_nodes
 
     graph_nodes.register_nodes(api)
-    if hasattr(api, "tool"):  # gemini_generate_image, gemini_image_models
+    if hasattr(api, "tool"):  # gemini_generate_image, gemini_image_models, antigravity_image
         graph_nodes.register_tools(api)
+        try:
+            api.tool(
+                antigravity_images.antigravity_image,
+                name=antigravity_images.TOOL,
+                intent=graph_nodes.MEDIA_INTENT,
+                listener=False,
+                visible=antigravity_images.is_visible,
+            )
+        except TypeError:  # a host from before visible=
+            api.tool(
+                antigravity_images.antigravity_image,
+                name=antigravity_images.TOOL,
+                intent=graph_nodes.MEDIA_INTENT,
+                listener=False,
+            )
     # hasattr: hosts older than register_media_generator just skip it
     if hasattr(api, "register_media_generator"):
         api.register_media_generator(

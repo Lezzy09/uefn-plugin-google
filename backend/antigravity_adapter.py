@@ -854,6 +854,35 @@ def acp_mcp_servers(host_config_path: str) -> list[dict[str, Any]]:
     return out
 
 
+def _keep_antigravity_pictures(root: Path, session_id: str, conv_id: str, since: float) -> int:
+    """Attach any pictures Antigravity's image-generator saved during this chat turn."""
+    if not session_id or not conv_id:
+        return 0
+    from .antigravity_images import new_pictures
+
+    folder = root / session_id
+    if not folder.is_dir():
+        return 0
+    found = new_pictures(root, session_id, since)
+    if not found:
+        return 0
+    try:
+        try:
+            from backend.plugin_api import note_image_file
+        except ImportError:
+            from frontend.ui_web.generated_images import note_image_file
+    except Exception:
+        return 0
+    kept = 0
+    for path in found:
+        try:
+            if note_image_file(path, conv_id=conv_id, gateway=AGENT_ID):
+                kept += 1
+        except Exception:
+            continue
+    return kept
+
+
 def _refuse_permission(method: str, params: dict[str, Any]) -> dict[str, Any]:
     if method != "session/request_permission":
         raise AcpMethodNotFound(f"Unsupported ACP client method: {method}")
@@ -991,12 +1020,17 @@ class AntigravityAdapter:
         tails: list[str] = []
 
         def run(sid: str, note: str = "") -> CodingAgentLaunchResult:
+            started = time.time()
             out = acp_turn(binary=binary, cwd=cwd, env=run_env, conv_id=conv_id, run_id=run_id, push=push,
                            model=model, effort=effort, session_id=sid, auto_approve=auto,
                            prompt_text=build_prompt(folder, system_prompt, note + full_prompt, resumed=bool(sid)),
                            add_dir=str(folder), extra_dirs=img_dirs, extra_args=extra_args, cancel=cancel,
                            timeout_s=timeout_s, mcp_servers=mcp_servers)
             tails[:] = [str(getattr(out, "output_tail", "") or "")]
+            if out.upstream_session_id and conv_id:
+                from .antigravity_images import brain_root
+
+                _keep_antigravity_pictures(brain_root(), out.upstream_session_id, conv_id, started)
             return out
 
         def user_stopped() -> bool:
